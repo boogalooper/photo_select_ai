@@ -56,22 +56,32 @@ class InsightFaceAnalyzer:
         self.portrait_preference = None
         preference_section = self.mode if self.mode in {"portrait", "group"} else "group"
         if bool(config.get(preference_section, {}).get("portrait_preference_enabled", self.mode == "group")):
-            # FBP is an optional ranking enhancement at runtime. install.bat
-            # still installs and validates it, but a later missing/corrupt model
-            # must never block the core portrait/group workflow.
+            # Portrait-preference models are optional ranking enhancements.
+            # Missing/corrupt public or personal backends must never block the
+            # core portrait/group workflow.
             preference_root = self.model_root.parent / "portrait_preference"
             try:
                 self.portrait_preference = PortraitPreferenceScorer(
                     preference_root, config, section=preference_section
                 )
+                self.log.info(
+                    "Portrait preference backend: requested=%s effective=%s (%s)",
+                    self.portrait_preference.requested_mode,
+                    self.portrait_preference.effective_mode,
+                    self.portrait_preference.backend_name,
+                )
+                if self.portrait_preference.notice:
+                    self.log.warning("Portrait preference fallback: %s", self.portrait_preference.notice)
+                    self.message(self.portrait_preference.notice)
             except Exception as exc:
                 self.portrait_preference = None
                 self.log.warning(
                     "Portrait preference model unavailable; using legacy ranking fallback: %s", exc
                 )
                 self.message(
-                    "Facial Beauty Prediction недоступен — используется резервный рейтинг качества. "
-                    "Основной анализ продолжен; при необходимости запустите install.bat для восстановления модели."
+                    "Модель предпочтений недоступна — используется резервный рейтинг качества. "
+                    "Основной анализ продолжен; публичную FBP можно восстановить через install.bat, "
+                    "а личную модель — повторно скопировать в models/personal_preference."
                 )
         self._cpu_fallback_allowed = bool(config["analysis"].get("insightface_cuda_fallback_cpu", True))
         self._cpu_fallback_used = False
@@ -223,7 +233,10 @@ class InsightFaceAnalyzer:
         if isinstance(first, tuple):
             first = first[0]
         suffix = " → CPU fallback" if self._cpu_fallback_used else ""
-        preference = " + FBP-ResNet18" if self.portrait_preference is not None else ""
+        preference = (
+            " + " + self.portrait_preference.backend_name
+            if self.portrait_preference is not None else ""
+        )
         return f"InsightFace/SCRFD+106 ({first}){suffix}{preference}"
 
     def _release_app(self) -> None:
@@ -320,7 +333,7 @@ class InsightFaceAnalyzer:
         else:
             min_fraction = float(self.config["analysis"].get("face_min_fraction", 0.0005))
         faces: list[FaceAssessment] = []
-
+        prepared: list[tuple[object, tuple[int, int, int, int], float]] = []
         for detected_face in detected or []:
             bbox = np.asarray(getattr(detected_face, "bbox", []), dtype=np.float32).reshape(-1)
             if bbox.size < 4:
@@ -333,7 +346,19 @@ class InsightFaceAnalyzer:
             fraction = (bw * bh) / float(max(1, w * h))
             if fraction < min_fraction:
                 continue
+            prepared.append((detected_face, (x1, y1, x2, y2), fraction))
 
+        if self.portrait_preference is not None and prepared:
+            # Personal ONNX supports a dynamic batch axis. Score all faces in
+            # the frame together so combined mode adds little Python/ORT overhead.
+            preference_rows = self.portrait_preference.score_many(
+                rgb, [bbox for _face, bbox, _fraction in prepared]
+            )
+        else:
+            preference_rows = [None] * len(prepared)
+
+        for (detected_face, face_bbox, fraction), preference in zip(prepared, preference_rows):
+            x1, y1, x2, y2 = face_bbox
             descriptor = _normalised_embedding(
                 getattr(detected_face, "normed_embedding", None)
                 if getattr(detected_face, "normed_embedding", None) is not None
@@ -343,15 +368,20 @@ class InsightFaceAnalyzer:
             face_sharp = sharpness_score(face_rgb)
             tech = technical_quality(face_rgb)
             det_score = float(getattr(detected_face, "det_score", 1.0) or 0.0)
-            if self.portrait_preference is not None:
-                # The scorer has already passed a startup forward-pass probe.
-                # If a later inference nevertheless fails, propagate it rather
-                # than mixing FBP and fallback rankings inside one shoot.
-                pref_score, pref_raw, pref_reliable = self.portrait_preference.score(
-                    rgb, (x1, y1, x2, y2)
-                )
+            if preference is not None:
+                pref_score = float(preference.get("score", 0.50))
+                pref_raw = float(preference.get("raw", 0.0))
+                pref_reliable = bool(preference.get("reliable", False))
+                pref_public_score = float(preference.get("public_score", 0.50))
+                pref_public_reliable = bool(preference.get("public_reliable", False))
+                pref_personal_score = float(preference.get("personal_score", 0.50))
+                pref_personal_reliable = bool(preference.get("personal_reliable", False))
+                pref_backend = str(preference.get("effective_mode", "off"))
             else:
                 pref_score, pref_raw, pref_reliable = 0.50, 0.0, False
+                pref_public_score, pref_public_reliable = 0.50, False
+                pref_personal_score, pref_personal_reliable = 0.50, False
+                pref_backend = "off"
 
             landmarks = _landmarks_106(detected_face)
             landmarks_ok = landmarks is not None and _fine_state_landmarks_reliable(
@@ -413,6 +443,11 @@ class InsightFaceAnalyzer:
                     portrait_preference_score=pref_score,
                     portrait_preference_raw=pref_raw,
                     portrait_preference_reliable=pref_reliable,
+                    portrait_preference_public_score=pref_public_score,
+                    portrait_preference_public_reliable=pref_public_reliable,
+                    portrait_preference_personal_score=pref_personal_score,
+                    portrait_preference_personal_reliable=pref_personal_reliable,
+                    portrait_preference_backend=pref_backend,
                     descriptor=descriptor,
                     landmarks_reliable=reliable,
                     detection_confidence=det_score,

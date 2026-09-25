@@ -31,13 +31,21 @@ class FaceAssessment:
     eye_sharpness: float
     technical: float
     quality: float
-    # Generic portrait-preference prior. The initial backend is a public
-    # facial-beauty regressor, but group selection normalizes it within each
-    # PersonTrack so absolute scores of different people are never compared.
-    # These fields are backend-agnostic for a future personalised ranker.
+    # Generic portrait-preference score. The backend can be public FBP, the
+    # personal Group Face Picker model, or their combination. Group selection
+    # normalizes it within each PersonTrack so scores of different people are
+    # never compared directly.
     portrait_preference_score: float = 0.50
     portrait_preference_raw: float = 0.0
     portrait_preference_reliable: bool = False
+    # Backend-specific scores are kept for diagnostics and future calibration.
+    # The generic fields above always contain the effective score used by the
+    # current public/personal/combined mode.
+    portrait_preference_public_score: float = 0.50
+    portrait_preference_public_reliable: bool = False
+    portrait_preference_personal_score: float = 0.50
+    portrait_preference_personal_reliable: bool = False
+    portrait_preference_backend: str = "off"
     descriptor: list[float] = field(default_factory=list)
     landmarks_reliable: bool = True
     detection_confidence: float = 1.0

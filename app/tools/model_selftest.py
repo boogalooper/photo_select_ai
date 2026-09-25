@@ -13,12 +13,13 @@ if str(_BOOT_ROOT) not in sys.path:
     sys.path.insert(0, str(_BOOT_ROOT))
 
 from app import __version__
-from app.analysis.portrait_preference import PortraitPreferenceScorer
+from app.analysis.portrait_preference import PersonalPreferenceScorer, PortraitPreferenceScorer
 from app.paths import ROOT
 
 MODEL_ROOT = ROOT / "models"
 INSIGHTFACE_PACK = MODEL_ROOT / "insightface" / "models" / "buffalo_l"
 PREFERENCE_DIR = MODEL_ROOT / "portrait_preference"
+PERSONAL_PREFERENCE_DIR = MODEL_ROOT / "personal_preference"
 MANIFEST_PATH = MODEL_ROOT / "model_manifest.json"
 
 # install.bat deliberately downloads and validates the complete official pack.
@@ -191,6 +192,25 @@ def _optional_preference_validation() -> None:
         )
 
 
+def _optional_personal_preference_validation() -> None:
+    model_path = PERSONAL_PREFERENCE_DIR / "personal_preference.onnx"
+    if not model_path.is_file():
+        return
+    print("Testing optional personal preference model on CPU ...")
+    try:
+        scorer = PersonalPreferenceScorer(PERSONAL_PREFERENCE_DIR)
+        sample = np.full((224, 224, 3), 128, dtype=np.uint8)
+        value = scorer.score_faces([sample])[0]
+        if not np.isfinite(value) or not (0.0 <= value <= 1.0):
+            raise RuntimeError(f"personal preference returned invalid score: {value}")
+        print(f"  PASS personal preference: score={value:.4f}")
+    except Exception as exc:
+        print(
+            "  WARNING personal preference model failed validation; public/legacy fallback remains available:",
+            type(exc).__name__ + ":", exc,
+        )
+
+
 def full_install_validation(write_manifest: bool) -> int:
     required = _paths_for(INSTALL_BUFFALO_MODELS, include_preference=True)
     ok, message = _basic_file_check(required)
@@ -201,6 +221,7 @@ def full_install_validation(write_manifest: bool) -> int:
         from insightface.app import FaceAnalysis  # noqa: F401
         _run_onnx_cpu_models(INSTALL_BUFFALO_MODELS)
         _run_preference_cpu_model()
+        _optional_personal_preference_validation()
     except Exception as exc:
         print("MODEL CHECK FAILED:", type(exc).__name__ + ":", exc)
         return 3
@@ -223,6 +244,7 @@ def runtime_full_validation(write_manifest: bool) -> int:
         print("RUNTIME MODEL CHECK FAILED:", type(exc).__name__ + ":", exc)
         return 3
     _optional_preference_validation()
+    _optional_personal_preference_validation()
     if write_manifest:
         _write_manifest()
     print("RUNTIME MODEL CHECK PASSED: required InsightFace models are loadable.")

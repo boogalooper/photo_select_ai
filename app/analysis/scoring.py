@@ -235,7 +235,7 @@ def select_portrait(frames: list[FrameAssessment], config: dict) -> Selection | 
         if face.portrait_preference_reliable
         else "pref=unknown"
     )
-    pref_mode = "FBP-primary" if use_preference else "legacy-fallback"
+    pref_mode = "preference-primary" if use_preference else "legacy-fallback"
     defect_key = _portrait_defect_key(best, config)
     legacy_score = portrait_score(best, config)
     reliable_pref_score = (

@@ -93,6 +93,28 @@ PORTRAIT_REPEAT_MODES = {
 }
 PORTRAIT_REPEAT_CODES = {value: label for label, value in PORTRAIT_REPEAT_MODES.items()}
 
+PREFERENCE_MODEL_MODES = {
+    "Публичная FBP": "public",
+    "Моя модель": "personal",
+    "Публичная FBP + моя модель": "combined",
+}
+PREFERENCE_MODEL_CODES = {value: label for label, value in PREFERENCE_MODEL_MODES.items()}
+
+def _available_preference_model_labels(personal_available: bool) -> tuple[str, ...]:
+    if personal_available:
+        return tuple(PREFERENCE_MODEL_MODES)
+    return (PREFERENCE_MODEL_CODES["public"],)
+
+def _normalize_preference_model_label(value: object, personal_available: bool) -> str:
+    raw = str(value or "public").strip()
+    if raw in PREFERENCE_MODEL_MODES:
+        code = PREFERENCE_MODEL_MODES[raw]
+    else:
+        code = raw.lower() if raw.lower() in PREFERENCE_MODEL_CODES else "public"
+    if code in {"personal", "combined"} and not personal_available:
+        code = "public"
+    return PREFERENCE_MODEL_CODES.get(code, PREFERENCE_MODEL_CODES["public"])
+
 class MainWindow(tk.Tk):
     def __init__(self, config: dict, initial_folder: str | None = None):
         super().__init__()
@@ -246,6 +268,19 @@ class MainWindow(tk.Tk):
         self.repeat_pose_center_shift_var = tk.DoubleVar(value=float(saved("repeat_pose_center_shift", p.get("repeat_pose_min_center_shift", 0.11))))
         self.repeat_pose_scale_change_var = tk.DoubleVar(value=float(saved("repeat_pose_scale_change", p.get("repeat_pose_min_scale_change", 0.32))))
         self.eye_threshold_var = tk.DoubleVar(value=float(saved("eye_threshold", config["analysis"]["eye_open_threshold"])))
+        self.personal_preference_model_path = (
+            Path(__file__).resolve().parents[2]
+            / "models" / "personal_preference" / "personal_preference.onnx"
+        )
+        self.personal_preference_available = self.personal_preference_model_path.is_file()
+        saved_preference_model = saved(
+            "portrait_preference_model",
+            config.get("analysis", {}).get("portrait_preference_model", "public"),
+        )
+        preference_model_label = _normalize_preference_model_label(
+            saved_preference_model, self.personal_preference_available
+        )
+        self.portrait_preference_model_var = tk.StringVar(value=preference_model_label)
 
         self.series_profile_var = tk.StringVar(value=SERIES_CUSTOM)
         self.advanced_var = tk.BooleanVar(value=self._advanced_visible)
@@ -379,7 +414,7 @@ class MainWindow(tk.Tk):
         self.group_settings_frame = groups
         ttk.Label(
             groups,
-            text="Перед оценкой привлекательности: открытые глаза, допустимый поворот головы, резкость и техническое качество проверяются раньше FBP.",
+            text="Перед оценкой моделью предпочтений: открытые глаза, допустимый поворот головы, резкость и техническое качество проверяются раньше.",
             wraplength=820,
         ).grid(row=0, column=0, columnspan=7, sticky="w", pady=(0, 4))
         ttk.Label(groups, text="Мин. лиц в группе:").grid(row=1, column=0, sticky="w", pady=1)
@@ -406,7 +441,7 @@ class MainWindow(tk.Tk):
         )
         c2.grid(row=3, column=0, columnspan=7, sticky="w", pady=(4, 0))
         self.group_camera_attention_check = c2
-        ToolTip(c2, "Только для групп. После проверки пригодности программа защищает кадры без явно отведённых взглядов, затем сравнивает их по FBP. Если в первой порции нет надёжного варианта, проверка автоматически расширяется. При отключении используется обычный выбор без критерия взгляда.")
+        ToolTip(c2, "Только для групп. После проверки пригодности программа защищает кадры без явно отведённых взглядов, затем сравнивает их по выбранной модели предпочтений. Если в первой порции нет надёжного варианта, проверка автоматически расширяется. При отключении используется обычный выбор без критерия взгляда.")
         ttk.Label(groups, text="Допустимый поворот / наклон головы, °:").grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
         head_turn = ttk.Spinbox(groups, from_=0, to=90, increment=5, textvariable=self.group_head_turn_var, width=5)
         head_turn.grid(row=4, column=3, columnspan=2, sticky="w", pady=(4, 0))
@@ -491,16 +526,21 @@ class MainWindow(tk.Tk):
             text=(
                 "Только режим «Портреты». Сначала отбраковываются закрытые глаза, нерезкость и плохое "
                 "техническое качество; поворот головы разрешён. Только после этого пригодные кадры "
-                "сравниваются по Facial Beauty Prediction. Старые веса глаз/резкости/улыбки больше не "
+                "сравниваются по выбранной модели предпочтений. Старые веса глаз/резкости/улыбки больше не "
                 "являются пользовательскими настройками и используются лишь как фиксированный fallback, "
-                "когда FBP недостаточно надёжен."
+                "когда модель предпочтений недостаточно надёжна."
             ),
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
+        ttk.Label(
+            tab,
+            text="Модель оценки лиц является общей для портретов и групп и выбирается в Расширенные → Общие / GPU.",
+            wraplength=790,
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8)); row += 1
         row = self._section(tab, row, "Пригодность")
         row = self._spin_row(
             tab, row, "Порог открытых глаз:", self.eye_threshold_var, 0.20, 0.85, 0.01,
-            "Рекомендуется: 0.45–0.60; по умолчанию 0.52. Больше → строже к прищуру и полузакрытым глазам. Этот порог применяется до FBP."
+            "Рекомендуется: 0.45–0.60; по умолчанию 0.52. Больше → строже к прищуру и полузакрытым глазам. Этот порог применяется до модели предпочтений."
         )
         ttk.Label(
             tab,
@@ -738,7 +778,25 @@ class MainWindow(tk.Tk):
     def _build_runtime_advanced(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
-        ttk.Label(tab, text="Общие настройки производительности и InsightFace/CUDA. Они применяются и к портретам, и к группам.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
+        ttk.Label(tab, text="Общие настройки модели оценки лиц, производительности и InsightFace/CUDA. Они применяются и к портретам, и к группам.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
+
+        row = self._section(tab, row, "Модель оценки лиц")
+        available_models = _available_preference_model_labels(self.personal_preference_available)
+        row = self._combo_row(
+            tab, row, "Использовать модель:", self.portrait_preference_model_var,
+            available_models,
+            "Общая настройка для портретов и групп. Публичная FBP — стандартная модель. Моя модель — personal_preference.onnx из models/personal_preference. Публичная FBP + моя модель — обе оценки имеют равный вес.",
+        )
+        model_status = (
+            "Личная модель найдена: personal_preference.onnx. Доступны все три режима."
+            if self.personal_preference_available
+            else "Личная модель не найдена. Доступна только публичная FBP. Чтобы включить персональные режимы, скопируйте personal_preference.onnx из Group Face Picker в models/personal_preference и перезапустите Photo Select AI."
+        )
+        ttk.Label(tab, text=model_status, wraplength=790).grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)
+        ); row += 1
+
+        row = self._section(tab, row, "Производительность")
         row = self._spin_row(tab, row, "Параллельные задачи EXIF и preview:", self.cpu_workers_var, 1, 8, 1,
             "Рекомендуется: 2. Это число используется для selective EXIF-чтения и предзагрузки изображений. Финальная XMP-запись выполняется отдельно и последовательно внутри каждого логического ресурса RAW+JPEG. На SSD можно попробовать 3–4; для HDD слишком большое значение может не ускорить работу.")
         row = self._section(tab, row, "Экспериментальное ускорение GPU")
@@ -858,6 +916,17 @@ class MainWindow(tk.Tk):
     def _repeat_pose_mode_code(self) -> str:
         value = str(self.repeat_pose_mode_var.get())
         return PORTRAIT_REPEAT_MODES.get(value, value.lower())
+
+    def _portrait_preference_model_code(self) -> str:
+        value = str(self.portrait_preference_model_var.get())
+        if value in PREFERENCE_MODEL_MODES:
+            code = PREFERENCE_MODEL_MODES[value]
+        else:
+            value = value.strip().lower()
+            code = value if value in PREFERENCE_MODEL_CODES else "public"
+        if code in {"personal", "combined"} and not self.personal_preference_available:
+            return "public"
+        return code
 
     def _apply_context_states(self):
         if not hasattr(self, "notebook"):
@@ -1232,6 +1301,7 @@ class MainWindow(tk.Tk):
                     "insightface_det_size_group": int(self.group_det_size_var.get()),
                     "insightface_det_thresh_group": float(self.group_det_thresh_var.get()),
                     "eye_open_threshold": float(self.eye_threshold_var.get()),
+                    "portrait_preference_model": self._portrait_preference_model_code(),
                 },
                 "portrait": {
                     "repeat_pose_mode": self._repeat_pose_mode_code(),
@@ -1473,6 +1543,10 @@ class MainWindow(tk.Tk):
             self.group_max_extra_var.set(int(c.get("group", {}).get("max_extra_candidates", 3)))
             self.group_find_candidates_var.set(bool(c.get("group", {}).get("find_headswap_candidates", True)))
             self.eye_threshold_var.set(float(c["analysis"]["eye_open_threshold"]))
+            pref_code = c.get("analysis", {}).get("portrait_preference_model", "public")
+            self.portrait_preference_model_var.set(
+                _normalize_preference_model_label(pref_code, self.personal_preference_available)
+            )
             self.series_profile_var.set("Сбалансированный")
         finally:
             self._applying_profile = False
@@ -1493,6 +1567,7 @@ class MainWindow(tk.Tk):
             "insightface_provider": self.provider_var.get(), "cuda_conv_algo": self.cuda_algo_var.get(), "cuda_fallback": self.cuda_fallback_var.get(), "cpu_workers": self.cpu_workers_var.get(), "parallel_face_analysis": self.parallel_face_analysis_var.get(), "parallel_face_workers": self.parallel_face_workers_var.get(), "gpu_memory_safe_mode": self.gpu_memory_safe_mode_var.get(), "gpu_session_mem_limit_gb": self.gpu_session_mem_limit_gb_var.get(), "group_secondary_face_workers": self.group_secondary_face_workers_var.get(), "group_gpu_recycle_every": self.group_gpu_recycle_every_var.get(),
             "gap": self.gap_var.get(), "name_gap": self.name_gap_var.get(), "min_frames": self.min_frames_var.get(), "series_algorithm": self.series_algorithm_var.get(), "sequential_similarity": self.sequential_similarity_var.get(), "sequential_confirm_frames": self.sequential_confirm_frames_var.get(), "dbscan_distance": self.dbscan_distance_var.get(), "dbscan_min_samples": self.dbscan_min_samples_var.get(), "segment_merge_distance": self.segment_merge_distance_var.get(), "min_confirmed_frames": self.min_confirmed_frames_var.get(), "confirm_det_thresh": self.confirm_det_thresh_var.get(), "confirm_face_min_pct": self.confirm_face_min_pct_var.get(), "cross_merge_seconds": self.cross_merge_seconds_var.get(), "cross_merge_distance": self.cross_merge_distance_var.get(), "no_face_tolerance": self.no_face_tolerance_var.get(), "portrait_boundary_guard": self.portrait_boundary_guard_var.get(), "portrait_boundary_guard_window": self.portrait_boundary_guard_window_var.get(), "portrait_boundary_guard_min_evidence": self.portrait_boundary_guard_min_evidence_var.get(), "portrait_boundary_guard_distance": self.portrait_boundary_guard_distance_var.get(), "portrait_boundary_guard_margin": self.portrait_boundary_guard_margin_var.get(), "repeat_pose_mode": self._repeat_pose_mode_code(), "repeat_pose_max_series_gap": self.repeat_pose_max_series_gap_var.get(), "repeat_pose_max_seconds": self.repeat_pose_max_seconds_var.get(), "repeat_pose_min_evidence": self.repeat_pose_min_evidence_var.get(), "repeat_pose_distance": self.repeat_pose_distance_var.get(), "repeat_pose_pair_similarity": self.repeat_pose_pair_similarity_var.get(), "repeat_pose_vote_fraction": self.repeat_pose_vote_fraction_var.get(), "repeat_pose_cohesion": self.repeat_pose_cohesion_var.get(), "repeat_pose_margin": self.repeat_pose_margin_var.get(), "repeat_pose_max_yellows": self.repeat_pose_max_yellows_var.get(), "repeat_pose_min_pose_frames": self.repeat_pose_min_pose_frames_var.get(), "repeat_pose_min_head_conf": self.repeat_pose_min_head_conf_var.get(), "repeat_pose_yaw_delta": self.repeat_pose_yaw_delta_var.get(), "repeat_pose_pitch_delta": self.repeat_pose_pitch_delta_var.get(), "repeat_pose_center_shift": self.repeat_pose_center_shift_var.get(), "repeat_pose_scale_change": self.repeat_pose_scale_change_var.get(), "insightface_det_thresh": self.det_thresh_var.get(), "det_size_portrait": self.det_size_portrait_var.get(), "face_min_pct": self.face_min_pct_var.get(),
             "eye_threshold": self.eye_threshold_var.get(),
+            "portrait_preference_model": self._portrait_preference_model_code(),
         })
 
     def _on_close(self):

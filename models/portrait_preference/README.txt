@@ -19,7 +19,8 @@ Source:
 
 The upstream demo loads this ResNet model with OpenCV DNN and uses a 224x224
 face crop. Photo Select AI keeps this model behind a generic portrait-preference
-interface so it can later be blended with or replaced by a personal ranker.
+interface. A Group Face Picker personal_preference.onnx can be placed in
+models/personal_preference and selected instead of, or together with, this model.
 
 In Group mode absolute scores are not compared between different people: each
 tracked person is ranked against their own takes. In Portrait mode the model
