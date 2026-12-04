@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import logging
 import math
+import numpy as np
 from statistics import median
 from typing import Callable
 
+from app.analysis.references import reference_vectors
 from app.analysis.matching import cosine_similarity
 from app.core.models import FaceAssessment, FrameAssessment, Selection
 
@@ -99,12 +101,17 @@ def _size_similarity(a: FaceAssessment, b: FaceAssessment) -> float:
     return max(0.0, min(1.0, small / big))
 
 
-def _face_track_match(face: FaceAssessment, track: PersonTrack, max_frame_gap: int) -> float:
+def _face_track_match(face: FaceAssessment, track: PersonTrack, max_frame_gap: int, profile=None) -> float:
     last = track.last
     if last is None:
         return -1.0
     _last_frame_idx, prev_face = last
-    desc_score = cosine_similarity(face.descriptor, track.centroid or prev_face.descriptor)
+    center, refs = profile if profile is not None else (track.centroid, [])
+    desc_score = cosine_similarity(face.descriptor, center or prev_face.descriptor)
+    if len(refs) >= 3 and desc_score >= 0.55:
+        similarities = sorted((cosine_similarity(face.descriptor, ref) for ref in refs), reverse=True)
+        corroborated = (similarities[0] + similarities[1]) / 2
+        desc_score += 0.35 * max(0.0, corroborated - desc_score)
     pos_score = _position_similarity(face, prev_face)
     size_score = _size_similarity(face, prev_face)
     # Strong bias to identity, but keep position because group members are
@@ -249,6 +256,44 @@ def _adaptive_eye_limits(tracks: list[PersonTrack], config: dict) -> tuple[dict[
 
 
 
+def _assign_faces(options, threshold, margin):
+    """Maximise total evidence above the acceptance threshold.
+
+    Private dummy columns allow any number of faces to remain unmatched.
+    For competing edges, compare with the best complete alternative.
+    """
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    columns = sorted({ti for row in options for _, ti in row})
+    if not columns:
+        return {}
+    lookup = {ti: col for col, ti in enumerate(columns)}
+    weights = np.full((len(options), len(columns) + len(options)), -1.0)
+    for fi, row in enumerate(options):
+        weights[fi, len(columns) + fi] = 0.0
+        for score, ti in row:
+            if score >= threshold:
+                weights[fi, lookup[ti]] = score - threshold + 1e-12
+    rows, cols = linear_sum_assignment(weights, maximize=True)
+    total = weights[rows, cols].sum()
+    degree = (weights[:, :len(columns)] > 0).sum(axis=0)
+    matches = {}
+    for fi, col in zip(rows, cols):
+        if col >= len(columns):
+            continue
+        if margin > 0 and (len(options[fi]) > 1 or degree[col] > 1):
+            saved = weights[fi, col]
+            weights[fi, col] = -1.0
+            alt_rows, alt_cols = linear_sum_assignment(weights, maximize=True)
+            gap = total - weights[alt_rows, alt_cols].sum()
+            weights[fi, col] = saved
+            if gap < margin:
+                continue
+        matches[int(fi)] = columns[col]
+    return matches
+
+
 def build_person_tracks(
     frames: list[FrameAssessment],
     config: dict,
@@ -265,6 +310,9 @@ def build_person_tracks(
     max_gap = int(cfg.get("track_max_frame_gap", 2))
 
     tracks: list[PersonTrack] = []
+    profile_cache = {}
+    deferred = []
+    margin = float(cfg.get("track_ambiguity_margin", 0.025))
     next_id = 1
     total_frames = max(1, len(frames))
     for frame_idx, frame in enumerate(frames):
@@ -277,33 +325,92 @@ def build_person_tracks(
         if not faces:
             continue
         pairs: list[tuple[float, int, int]] = []
-        for fi, face in enumerate(faces):
-            for ti, track in enumerate(tracks):
-                last = track.last
-                if last is None:
-                    continue
-                if frame_idx - last[0] > max_gap:
-                    continue
-                score = _face_track_match(face, track, max_gap)
-                pairs.append((score, fi, ti))
-        pairs.sort(reverse=True, key=lambda x: x[0])
-        used_faces: set[int] = set()
-        used_tracks: set[int] = set()
-        for score, fi, ti in pairs:
-            if score < score_thresh:
-                break
-            if fi in used_faces or ti in used_tracks:
+        batch = None
+        width = len(faces[0].descriptor)
+        if all(len(face.descriptor) == width for face in faces):
+            batch = np.asarray([face.descriptor for face in faces], dtype=float)
+            norms = np.linalg.norm(batch, axis=1, keepdims=True)
+            if np.all(norms > 1e-12):
+                batch = batch / norms
+            else:
+                batch = None
+        for ti, track in enumerate(tracks):
+            last = track.last
+            if last is None or frame_idx - last[0] > max_gap:
                 continue
+            count = len(track.observations)
+            cached = profile_cache.get(ti)
+            if cached is None or cached[0] != count:
+                refs = reference_vectors([f for _, f in track.observations]) if count >= 3 else []
+                center = track.centroid or last[1].descriptor
+                vectors = [center] + (refs if len(refs) >= 3 else [])
+                matrix = None
+                if center and all(len(v) == len(center) for v in vectors):
+                    matrix = np.asarray(vectors, dtype=float)
+                    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+                    matrix = matrix / norms if np.all(norms > 1e-12) else None
+                profile_cache[ti] = count, (center, refs), matrix
+            _, profile, matrix = profile_cache[ti]
+            if batch is None or matrix is None or matrix.shape[1] != width:
+                for fi, face in enumerate(faces):
+                    pairs.append((_face_track_match(face, track, max_gap, profile), fi, ti))
+                continue
+            similarities = np.einsum("ij,kj->ik", batch, matrix)
+            identity = similarities[:, 0].copy()
+            if similarities.shape[1] >= 4:
+                top = np.partition(similarities[:, 1:], -2, axis=1)[:, -2:].mean(axis=1)
+                identity += np.where(identity >= 0.55, 0.35*np.maximum(0, top-identity), 0)
+            for fi, face in enumerate(faces):
+                score = (0.72*max(-1.0, identity[fi]) + 0.20*_position_similarity(face, last[1])
+                         + 0.08*_size_similarity(face, last[1]))
+                pairs.append((score, fi, ti))
+        options = [[] for _ in faces]
+        for score, fi, ti in pairs:
+            if score >= score_thresh:
+                options[fi].append((score, ti))
+        matches = _assign_faces(options, score_thresh, margin)
+        for fi, ti in matches.items():
             tracks[ti].add(frame_idx, faces[fi])
-            used_faces.add(fi)
-            used_tracks.add(ti)
+        assigned_tracks = set(matches.values())
+        disputed = []
         for fi, face in enumerate(faces):
-            if fi in used_faces:
+            if fi in matches:
+                continue
+            remaining = [(score, ti) for score, ti in options[fi] if ti not in assigned_tracks]
+            if remaining:
+                disputed.append((face, remaining))
                 continue
             track = PersonTrack(track_id=next_id)
             next_id += 1
             track.add(frame_idx, face)
             tracks.append(track)
+        if disputed:
+            deferred.append((frame_idx, disputed))
+    # Freeze all anchor observations before resolving disputed frames.
+    occupied = [{idx for idx, _ in track.observations} for track in tracks]
+    additions = []
+    for idx, disputed in deferred:
+        options = []
+        for face, candidates in disputed:
+            scores = []
+            for prior, ti in candidates:
+                if idx in occupied[ti]:
+                    continue
+                following = next((f for j, f in tracks[ti].observations if idx < j <= idx + max_gap), None)
+                score = prior
+                if following is not None:
+                    future = _face_track_match(face, PersonTrack(0, [(idx, following)]), max_gap)
+                    score = (prior + future) / 2
+                if score >= score_thresh:
+                    scores.append((score, ti))
+            options.append(scores)
+        for fi, ti in _assign_faces(options, score_thresh, margin).items():
+            additions.append((idx, ti, disputed[fi][0]))
+    for idx, ti, face in additions:
+        tracks[ti].add(idx, face)
+    if additions:
+        for track in tracks:
+            track.observations.sort(key=lambda item: item[0])
     raw_track_count = len(tracks)
     tracks = _merge_fragmented_tracks(tracks, config)
     min_presence = max(1, int(cfg.get("min_track_presence", 2)))
@@ -876,17 +983,11 @@ def _camera_attention_face_matrix(
                     identity = 0.50
                 pos_score = max(0.0, 1.0 - pos_dist / max(1e-6, max_position))
                 pairs.append((0.78 * identity + 0.22 * pos_score, ti, fi))
-        pairs.sort(reverse=True)
-        used_tracks: set[int] = set()
-        used_faces: set[int] = set()
-        matched: dict[int, FaceAssessment] = {}
-        for _score, ti, fi in pairs:
-            if ti in used_tracks or fi in used_faces:
-                continue
-            used_tracks.add(ti)
-            used_faces.add(fi)
-            matched[tracks[ti].track_id] = frame.faces[fi]
-        result[frame_idx] = matched
+        options = [[] for _ in frame.faces]
+        for score, ti, fi in pairs:
+            options[fi].append((score, ti))
+        matches = _assign_faces(options, 0.0, float(cfg.get("track_ambiguity_margin", 0.025)))
+        result[frame_idx] = {tracks[ti].track_id: frame.faces[fi] for fi, ti in matches.items()}
     return result
 
 

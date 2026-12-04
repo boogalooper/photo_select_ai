@@ -272,7 +272,7 @@ class InsightFaceAnalyzer:
         # from retaining many gigabytes of CUDA arena memory.
         gc.collect()
 
-    def analyze(self, photo: PhotoFile, rgb: np.ndarray) -> FrameAssessment:
+    def analyze(self, photo: PhotoFile, rgb: np.ndarray, *, origin=(0, 0), full_shape=None) -> FrameAssessment:
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(
@@ -281,7 +281,7 @@ class InsightFaceAnalyzer:
                     category=FutureWarning,
                     module=r"insightface\.utils\.face_align",
                 )
-                return self._analyze_once(photo, rgb)
+                return self._analyze_once(photo, rgb, origin, full_shape)
         except Exception as exc:
             if self._should_fallback_cpu(exc):
                 self._fallback_to_cpu(exc)
@@ -292,7 +292,7 @@ class InsightFaceAnalyzer:
                         category=FutureWarning,
                         module=r"insightface\.utils\.face_align",
                     )
-                    return self._analyze_once(photo, rgb)
+                    return self._analyze_once(photo, rgb, origin, full_shape)
             raise
 
     def _should_fallback_cpu(self, exc: Exception) -> bool:
@@ -313,7 +313,7 @@ class InsightFaceAnalyzer:
         self._cpu_fallback_used = True
         self._activate("cpu")
 
-    def _analyze_once(self, photo: PhotoFile, rgb: np.ndarray) -> FrameAssessment:
+    def _analyze_once(self, photo: PhotoFile, rgb: np.ndarray, origin=(0, 0), full_shape=None) -> FrameAssessment:
         h, w = rgb.shape[:2]
         frame_technical = technical_quality(rgb)
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -395,7 +395,8 @@ class InsightFaceAnalyzer:
                 # and a pose-description cue in Portrait mode. Estimate it for
                 # both modes from the already available 106 landmarks.
                 head_frontal, head_pose_conf, head_yaw, head_pitch = _head_pose_metrics(
-                    landmarks, rgb.shape, self.config
+                    landmarks if full_shape is None else landmarks + np.asarray(origin),
+                    rgb.shape if full_shape is None else full_shape, self.config
                 )
                 if self.mode == "group" and bool(self.config.get("group", {}).get("camera_attention_enabled", False)):
                     attention, attention_conf, head_frontal = _camera_attention_metrics(

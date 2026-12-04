@@ -19,8 +19,11 @@ from app.analysis.grouping import (
     split_group_candidate_by_identity,
     stabilize_group_frame_order,
 )
+from app.analysis import recovery
 from app.analysis.scoring import select_portrait, sort_portrait_selections
 from app.core.models import FrameAssessment, RunStats, Selection
+from app.paths import ROOT
+from app.core.assessment_cache import AssessmentCache, input_key, signature
 from app.core.preview import load_preview
 from app.core.scanner import ScanReport, scan_photos
 from app.core.series import (
@@ -412,6 +415,42 @@ class AnalysisPipeline:
         gc.collect()
 
     def _iter_analyzed_frames(self, jobs, analyzers, long_edge: int, fallback_half: bool):
+        if not self.config.get("runtime", {}).get("assessment_cache_enabled", True):
+            yield from self._analyze_uncached(jobs, analyzers, long_edge, fallback_half)
+            return
+        try:
+            profile = signature(analyzers[0], long_edge, fallback_half)
+        except OSError as exc:
+            self.log.warning("Cannot identify model files: %s", exc)
+            yield from self._analyze_uncached(jobs, analyzers, long_edge, fallback_half)
+            return
+        cache = AssessmentCache(ROOT / "runtime" / "cache" / "frame_assessments.sqlite3")
+        hits = 0
+        pending = []
+        keys = {}
+        backend = analyzers[0].backend_name
+        try:
+            for payload, photo in jobs:
+                self._check_cancelled()
+                key = input_key(photo.path, self._pair_preview_fallbacks.get(photo.path))
+                frame = cache.read(profile, photo, key)
+                if frame is not None and all(a.backend_name == backend for a in analyzers):
+                    hits += 1
+                    yield payload, frame, None
+                else:
+                    pending.append((payload, photo))
+                    keys[payload] = key
+            for payload, frame, error in self._analyze_uncached(pending, analyzers, long_edge, fallback_half):
+                if error is None and frame is not None and all(a.backend_name == backend for a in analyzers):
+                    key = input_key(frame.photo.path, self._pair_preview_fallbacks.get(frame.photo.path))
+                    if key == keys[payload]:
+                        cache.write(profile, frame, key)
+                yield payload, frame, error
+        finally:
+            cache.close()
+            self.log.info("FRAME CACHE | hits=%d | scheduled=%d", hits, len(pending))
+
+    def _analyze_uncached(self, jobs, analyzers, long_edge, fallback_half):
         """Yield ``(payload, assessment, error)`` as frames finish.
 
         With one analyzer this keeps the bounded CPU preview prefetch path.
@@ -596,6 +635,8 @@ class AnalysisPipeline:
                     [frame for frame in candidate_frames if frame is not None]
                     for candidate_frames in all_candidate_assessments
                 ]
+                if not stats.analysis_errors:
+                    self._recover_missing(all_candidate_assessments, analyzers[0], long_edge, fallback_half, stats)
             finally:
                 # Release every primary analyzer before creating the more
                 # demanding high-resolution stage. Parallel mode therefore
@@ -662,6 +703,34 @@ class AnalysisPipeline:
                 cleanup_temp()
         self.progress(100.0, "Готово")
         return stats, selections
+
+    def _recover_missing(self, blocks, analyzer, long_edge, fallback_half, stats):
+        minimum = self.config["analysis"].get("face_min_fraction", 0.0005)
+        if self.mode == "group":
+            minimum = self.config["group"].get("min_track_face_fraction", minimum)
+        checked = recovered = 0
+        for block in blocks:
+            frames = stabilize_group_frame_order(block) if self.mode == "group" else block
+            jobs = []
+            for left, frame, right in zip(frames, frames[1:], frames[2:]):
+                self._check_cancelled()
+                refs = recovery.targets(left, frame, right, self.mode)
+                if refs:
+                    jobs.append((frame, refs))
+            for frame, refs in jobs:
+                self._check_cancelled()
+                self.progress(55.0 if self.mode == "group" else 78.0,
+                              f"Проверка пропущенных лиц: {frame.photo.path.name}")
+                rgb = self._load_preview_with_pair_fallback(frame.photo.path, long_edge, fallback_half)
+                was_empty = not frame.faces
+                checked += 1
+                for pair in refs:
+                    self._check_cancelled()
+                    recovered += int(recovery.recover(frame, rgb, analyzer, pair, float(minimum)))
+                if was_empty and frame.faces:
+                    stats.frames_without_faces -= 1
+        self.log.info("LOCAL FACE RECOVERY | mode=%s | checked_frames=%d | recovered_faces=%d",
+                      self.mode, checked, recovered)
 
     def _run_portrait_mode(self, candidates: list[list[FrameAssessment]], writer: XmpWriter, stats: RunStats, selections: list[Selection]) -> None:
         min_frames = int(self.config["series"]["min_frames"])

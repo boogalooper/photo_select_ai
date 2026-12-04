@@ -5,6 +5,7 @@ import math
 import statistics
 from dataclasses import dataclass
 
+from app.analysis.references import reference_vectors
 from app.analysis.matching import cosine_similarity
 from .models import FaceAssessment, FrameAssessment, PhotoFile, PhotoSeries
 
@@ -401,18 +402,26 @@ def _refine_portrait_dbscan_v3(frames: list[FrameAssessment], config: dict) -> R
     # Otherwise leave it as an isolated temporary label; weak-run validation
     # below will normally discard it rather than selecting a random frame.
     next_unique = -1000
+    anchors = dict(zip(descriptor_indices, desc_labels))
+    disputed = set()
+    margin = float(series_cfg.get("portrait_noise_ambiguity_margin", 0.035))
     for pos, label in enumerate(desc_labels):
         if label >= 0:
             continue
-        vec = descriptors[pos]
-        best_label: int | None = None
-        best_dist = 99.0
-        for candidate, centroid in centroids.items():
-            dist = _cosine_distance_vec(vec, centroid)
-            if dist < best_dist:
-                best_dist = dist
-                best_label = candidate
-        if best_label is not None and best_dist <= attach_eps:
+        ranked = sorted((_cosine_distance_vec(descriptors[pos], center), candidate)
+                        for candidate, center in centroids.items())
+        best_dist, best_label = ranked[0]
+        if best_dist <= attach_eps:
+            plausible = {candidate for dist, candidate in ranked
+                         if dist <= attach_eps and dist - best_dist < margin}
+            if len(plausible) > 1:
+                idx = descriptor_indices[pos]
+                left = anchors.get(idx - 1)
+                right = anchors.get(idx + 1)
+                if left == right and left in plausible:
+                    best_label = left
+                else:
+                    disputed.add(idx)
             desc_labels[pos] = best_label
         else:
             desc_labels[pos] = next_unique
@@ -420,13 +429,14 @@ def _refine_portrait_dbscan_v3(frames: list[FrameAssessment], config: dict) -> R
 
     frame_labels: list[int | None] = [None] * len(frames)
     for frame_idx, label in zip(descriptor_indices, desc_labels):
-        frame_labels[frame_idx] = label
+        if frame_idx not in disputed:
+            frame_labels[frame_idx] = label
 
     # Bridge only an *interior* detector miss where the same child is visible
     # on both sides.  Do not extend a child over leading/trailing wall/floor
     # frames and do not assign a gap between two different children to either.
     for idx, label in enumerate(frame_labels):
-        if label is not None:
+        if label is not None or idx in disputed:
             continue
         prev_idx = next(
             (j for j in range(idx - 1, max(-1, idx - no_face_tolerance - 2), -1) if frame_labels[j] is not None),
@@ -436,7 +446,7 @@ def _refine_portrait_dbscan_v3(frames: list[FrameAssessment], config: dict) -> R
             (j for j in range(idx + 1, min(len(frames), idx + no_face_tolerance + 2)) if frame_labels[j] is not None),
             None,
         )
-        if prev_idx is None or next_idx is None:
+        if prev_idx is None or next_idx is None or any(j in disputed for j in range(prev_idx, next_idx + 1)):
             continue
         prev_label = frame_labels[prev_idx]
         next_label = frame_labels[next_idx]
@@ -452,7 +462,7 @@ def _refine_portrait_dbscan_v3(frames: list[FrameAssessment], config: dict) -> R
     if min_confirmed > 1:
         same_person_threshold = _same_person_threshold(config)
         for idx in range(1, len(frame_labels) - 1):
-            if frame_labels[idx - 1] == frame_labels[idx + 1] != frame_labels[idx]:
+            if idx not in disputed and frame_labels[idx - 1] is not None and frame_labels[idx - 1] == frame_labels[idx + 1] != frame_labels[idx]:
                 face = _frame_face(frames[idx])
                 neighbour_faces = (_frame_face(frames[idx - 1]), _frame_face(frames[idx + 1]))
                 similarities = [
@@ -463,6 +473,9 @@ def _refine_portrait_dbscan_v3(frames: list[FrameAssessment], config: dict) -> R
                     frame_labels[idx] = frame_labels[idx - 1]
                 else:
                     frame_labels[idx] = None
+
+    for idx in disputed:
+        frame_labels[idx] = None
 
     # Build labelled chronological segments. None-only gaps are intentionally
     # omitted: they are not portrait series and therefore can never be selected.
@@ -771,23 +784,8 @@ class PortraitRepeatLinkResult:
 
 def _repeat_pose_vectors(frames: list[FrameAssessment], config: dict, limit: int) -> list[list[float]]:
     """Return a few strong ArcFace embeddings for one portrait series."""
-    ranked: list[tuple[float, list[float]]] = []
-    for frame in frames:
-        face = _frame_face(frame)
-        vec = _frame_descriptor(frame)
-        if face is None or not vec:
-            continue
-        # Prefer stable, large, high-quality faces without requiring the strict
-        # DBSCAN confirmation gate.  A difficult side pose may be exactly the
-        # repeated series that this stage is meant to recover.
-        rank = (
-            0.52 * max(0.0, min(1.0, float(face.detection_confidence)))
-            + 0.30 * max(0.0, min(1.0, float(face.quality)))
-            + 0.18 * max(0.0, min(1.0, float(face.face_sharpness)))
-        )
-        ranked.append((rank, vec))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    return [vec for _rank, vec in ranked[: max(1, limit)]]
+    faces = [frame.primary_face for frame in frames if frame.primary_face is not None]
+    return reference_vectors([f for f in faces if f.descriptor_source == "insightface"], limit)
 
 
 def _repeat_pose_match_metrics(
