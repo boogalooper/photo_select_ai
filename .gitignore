@@ -14,7 +14,6 @@
 /runtime/*
 !/runtime/.gitkeep
 /models/insightface/
-/models/personal_preference/
 /models/portrait_preference/beauty_resnet.*
 /config/ui_state.json
 /logs/
