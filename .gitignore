@@ -14,11 +14,13 @@
 /runtime/*
 !/runtime/.gitkeep
 /models/insightface/
+/models/personal_preference/*
+!/models/personal_preference/personal_preference.onnx
+!/models/personal_preference/personal_preference.json
 /models/portrait_preference/beauty_resnet.*
 /config/ui_state.json
 /logs/
 /temp/
-/tests
 
 # Python caches
 __pycache__/

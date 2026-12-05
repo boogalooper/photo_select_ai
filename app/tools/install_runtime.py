@@ -1,26 +1,38 @@
 from __future__ import annotations
 
+import argparse
 from importlib.metadata import PackageNotFoundError, version
 import os
-import shutil
+from pathlib import Path
 import subprocess
 import sys
 
+_BOOT_ROOT = Path(__file__).resolve().parents[2]
+if str(_BOOT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BOOT_ROOT))
+from app.utils.nvidia import query_nvidia
+
+ORT_VERSION = '1.26.0'
+GPU_PACKAGES = (
+    'nvidia-cuda-runtime-cu12==12.8.90',
+    'nvidia-cuda-nvrtc-cu12==12.8.93',
+    'nvidia-nvjitlink-cu12==12.8.93',
+    'nvidia-cublas-cu12==12.8.5.5',
+    'nvidia-cufft-cu12==11.3.3.83',
+    'nvidia-curand-cu12==10.3.9.90',
+    'nvidia-cudnn-cu12==9.24.0.43',
+)
+
 
 def pip_install(*args: str) -> int:
-    """Install packages using the TLS mode selected in install.bat."""
-    cmd = [sys.executable, "-m", "pip", "install"]
-    if os.environ.get("PHOTOSELECT_PIP_INSECURE_PYPI") == "1":
-        cmd += [
-            "--index-url", "https://pypi.org/simple",
-            "--trusted-host", "pypi.org",
-            "--trusted-host", "files.pythonhosted.org",
-        ]
-    cmd.extend(args)
-    return subprocess.call(cmd)
+    cmd = [sys.executable, '-m', 'pip', 'install']
+    if os.environ.get('PHOTOSELECT_PIP_INSECURE_PYPI') == '1':
+        cmd += ['--index-url', 'https://pypi.org/simple', '--trusted-host', 'pypi.org',
+                '--trusted-host', 'files.pythonhosted.org']
+    return subprocess.call(cmd + list(args))
 
 
-def installed(name):
+def installed(name: str) -> bool:
     try:
         version(name)
         return True
@@ -28,56 +40,73 @@ def installed(name):
         return False
 
 
-def has_nvidia() -> bool:
-    return shutil.which("nvidia-smi") is not None
+def installed_kind() -> str:
+    cpu, cuda = installed('onnxruntime'), installed('onnxruntime-gpu')
+    if cpu == cuda:
+        raise RuntimeError('Exactly one ONNX Runtime distribution must be installed.')
+    return 'cuda' if cuda else 'cpu'
 
 
-def install_ort() -> int:
-    gpu = has_nvidia()
-    other = "onnxruntime" if gpu else "onnxruntime-gpu"
-    # Both distributions own the same files. Repair the active wheel after
-    # removing a conflicting distribution, even when its version is correct.
-    repair = []
-    if installed(other):
-        rc = subprocess.call([sys.executable, "-m", "pip", "uninstall", "-y", other])
-        if rc:
-            return rc
-        repair = ["--force-reinstall"]
-    if gpu:
-        print("NVIDIA GPU detected. Installing pinned CUDA 12.8 runtime for ONNX Runtime 1.26.0...")
-        gpu_packages = (
-            "onnxruntime-gpu==1.26.0",
-            "nvidia-cuda-runtime-cu12==12.8.90",
-            "nvidia-cuda-nvrtc-cu12==12.8.93",
-            "nvidia-nvjitlink-cu12==12.8.93",
-            "nvidia-cublas-cu12==12.8.5.5",
-            "nvidia-cufft-cu12==11.3.3.83",
-            "nvidia-curand-cu12==10.3.9.90",
-            "nvidia-cudnn-cu12==9.24.0.43",
-        )
-        rc = pip_install("--no-deps", *gpu_packages[1:])
-        if rc == 0:
-            rc = pip_install("--no-deps", *repair, gpu_packages[0])
-        if rc == 0:
-            return 0
-        print("GPU runtime installation failed; falling back to CPU ONNX Runtime 1.26.0.")
-        if installed("onnxruntime-gpu"):
-            rc = subprocess.call([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime-gpu"])
-            if rc:
-                return rc
-    return pip_install("--no-deps", *repair, "onnxruntime==1.26.0")
+def uninstall(*names: str) -> int:
+    names = [name for name in names if installed(name)]
+    return subprocess.call([sys.executable, '-m', 'pip', 'uninstall', '-y', *names]) if names else 0
+
+
+def install_cpu(*, repair: bool = False) -> int:
+    # The ORT distributions share files: always repair after removing GPU ORT.
+    conflict = installed('onnxruntime-gpu')
+    rc = uninstall('onnxruntime-gpu')
+    if rc:
+        return rc
+    flags = ['--force-reinstall'] if repair or conflict else []
+    rc = pip_install('--no-deps', *flags, f'onnxruntime=={ORT_VERSION}')
+    if rc:
+        return rc
+    # Remove only the pinned CUDA components owned by this private runtime.
+    rc = uninstall(*(p.split('==')[0] for p in GPU_PACKAGES))
+    if not rc:
+        print('CPU runtime installed. NVIDIA CUDA components are not required.')
+    return rc
+
+
+def install_ort(mode: str = 'auto') -> int:
+    gpu = query_nvidia() if mode == 'auto' else None
+    if not gpu:
+        print('CPU mode selected.' if mode == 'cpu' else 'No working NVIDIA driver detected. Installing CPU runtime.')
+        return install_cpu()
+    print(f'NVIDIA detected: {gpu}. Installing pinned CUDA 12.8 runtime...')
+    conflict = installed('onnxruntime')
+    rc = uninstall('onnxruntime')
+    if rc:
+        return rc
+    flags = ['--force-reinstall'] if conflict else []
+    rc = pip_install('--no-deps', *GPU_PACKAGES)
+    if rc == 0:
+        rc = pip_install('--no-deps', *flags, f'onnxruntime-gpu=={ORT_VERSION}')
+    if rc == 0:
+        return 0
+    print('GPU runtime installation failed; falling back to CPU ONNX Runtime.')
+    return install_cpu(repair=True)
 
 
 def main() -> int:
-    rc = install_ort()
-    if rc != 0:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--mode', choices=('auto', 'cpu'), default='auto')
+    parser.add_argument('--installed-kind', action='store_true')
+    args = parser.parse_args()
+    if args.installed_kind:
+        try:
+            print(installed_kind())
+            return 0
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    rc = install_ort(args.mode)
+    if rc:
         return rc
-
-    # InsightFace itself is installed without dependencies so pip cannot replace
-    # our deliberately selected ONNX Runtime distribution.
-    print("Installing InsightFace Python library (without replacing ONNX Runtime)...")
-    return pip_install("--no-deps", "insightface==1.0.1")
+    print('Installing InsightFace Python library (without replacing ONNX Runtime)...')
+    return pip_install('--no-deps', 'insightface==1.0.1')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())

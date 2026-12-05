@@ -5,6 +5,31 @@ set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "PIP_DISABLE_PIP_VERSION_CHECK=1"
 set "PHOTOSELECT_PIP_INSECURE_PYPI=0"
+echo ==============================================
+echo Photo Select AI - installation
+echo Private Python: CPython 3.11.16 x64 via uv
+echo System Python and winget are not used.
+echo ==============================================
+set "RUNTIME_MODE=auto"
+if /i "%~1"=="cpu" goto :select_cpu
+if /i "%~1"=="auto" goto :device_selected
+if not "%~1"=="" (
+  echo Usage: install.bat [auto^|cpu]
+  goto :install_failed
+)
+echo.
+echo Device for face analysis:
+echo   [1] Auto ^(NVIDIA CUDA if detected, otherwise CPU^)
+echo   [2] CPU only ^(smaller installation^)
+echo   [3] Cancel installation
+choice /C 123 /N /M "Choose 1, 2 or 3: "
+if errorlevel 3 goto :install_failed
+if errorlevel 2 goto :select_cpu
+goto :device_selected
+:select_cpu
+set "RUNTIME_MODE=cpu"
+:device_selected
+echo Selected installation mode: %RUNTIME_MODE%
 
 if exist "config\ca-bundle.pem" (
   set "PIP_CERT=%CD%\config\ca-bundle.pem"
@@ -13,11 +38,6 @@ if exist "config\ca-bundle.pem" (
   echo Using custom CA bundle for Python tools: config\ca-bundle.pem
 )
 
-echo ==============================================
-echo Photo Select AI - installation
-echo Private Python: CPython 3.11.16 x64 via uv
-echo System Python and winget are not used.
-echo ==============================================
 echo.
 echo Connection mode for Python packages:
 echo   [1] Normal secure mode ^(recommended^)
@@ -109,7 +129,7 @@ if "%PHOTOSELECT_PIP_INSECURE_PYPI%"=="1" (
 )
 if errorlevel 1 goto :pip_failed
 
-"%PY%" "app\tools\install_runtime.py"
+"%PY%" "app\tools\install_runtime.py" --mode %RUNTIME_MODE%
 if errorlevel 1 goto :runtime_failed
 :verify_packages
 echo.
@@ -155,7 +175,7 @@ echo.
 choice /C 12 /N /M "Choose 1 or 2: "
 if errorlevel 2 goto :install_failed
 set "PHOTOSELECT_PIP_INSECURE_PYPI=1"
-"%PY%" "app\tools\install_runtime.py"
+"%PY%" "app\tools\install_runtime.py" --mode %RUNTIME_MODE%
 if errorlevel 1 goto :install_failed
 goto :verify_packages
 
@@ -183,12 +203,22 @@ if errorlevel 1 (
 if errorlevel 1 goto :install_failed
 
 echo.
+set "INSTALLED_KIND="
+for /f "delims=" %%I in ('%PY% app\tools\install_runtime.py --installed-kind') do set "INSTALLED_KIND=%%I"
+if /i "%INSTALLED_KIND%"=="cpu" (
+  echo CPU runtime verified. CUDA self-test not required.
+  goto :install_complete
+)
+if /i not "%INSTALLED_KIND%"=="cuda" goto :install_failed
 echo Running CUDA self-test ^(detector + recognition + landmarks^)...
 "%PY%" "app\tools\cuda_selftest.py"
-if errorlevel 1 (
+set "CUDA_TEST_RC=%ERRORLEVEL%"
+if "%CUDA_TEST_RC%"=="10" (
+  echo CUDA self-test skipped: no working NVIDIA driver detected. CPU validation passed.
+) else if not "%CUDA_TEST_RC%"=="0" (
   echo.
   echo WARNING: CUDA self-test failed. The application is still installed and can use CPU fallback.
-  echo For RTX 5090, update the NVIDIA driver to at least 570.65 and rerun install.bat.
+  echo Update the NVIDIA driver for your GPU and CUDA 12.8, or rerun install.bat cpu.
   echo The log above also shows the exact NVIDIA runtime package versions.
 ) else (
   echo CUDA self-test passed.
@@ -213,7 +243,8 @@ echo Complete InsightFace buffalo_l archive is SHA-256 verified and the 3 requir
 echo Public portrait-preference model source is pinned to an immutable upstream commit and validated with OpenCV DNN.
 echo Its SHA-256 values are recorded in the model manifest; runtime can fall back safely if FBP is later unavailable.
 echo Old MediaPipe package/model remnants were removed.
-echo CUDA 12.8 runtime components are pinned and Windows DLL paths are configured at runtime.
+if /i "%INSTALLED_KIND%"=="cuda" echo CUDA 12.8 runtime components are installed; CPU fallback is available.
+if /i "%INSTALLED_KIND%"=="cpu" echo CPU-only runtime installed. No CUDA runtime components are needed.
 echo.
 echo Use run.bat or: run.bat "D:\Photos\Shoot"
 echo.

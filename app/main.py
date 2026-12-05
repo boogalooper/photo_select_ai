@@ -20,6 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("portrait", "group"), default=None, help="Analysis mode")
     parser.add_argument("--cli", action="store_true", help="Run immediately without Tkinter")
     parser.add_argument("--config", type=Path, default=None, help="Alternative JSON config")
+    parser.add_argument("--existing-label-policy", choices=("update", "preserve"), default=None)
     parser.add_argument("--label-scheme", choices=("bridge", "lightroom", "custom"), default=None)
     return parser
 
@@ -30,6 +31,8 @@ def main() -> int:
     config = load_config(args.config)
     if args.label_scheme:
         config = merged_config(config, {"xmp": {"scheme": args.label_scheme}})
+    if args.existing_label_policy:
+        config = merged_config(config, {"xmp": {"existing_label_policy": args.existing_label_policy}})
     if args.mode:
         config = merged_config(config, {"runtime": {"mode": args.mode}})
 
@@ -92,7 +95,8 @@ def main() -> int:
                 f"rawpy={stats.raw_preview_rawpy}, JPEG из контейнера={stats.raw_preview_embedded_jpeg}, "
                 f"demosaic={stats.raw_preview_demosaic}"
             )
-            print(f"Ресурсов со старыми RED/YELLOW очищено: {stats.labels_cleared_before_run}")
+            print(f"Ресурсов с удалёнными метками: {stats.labels_cleared_before_run}")
+            print(f"Выбранных ресурсов с сохранённой меткой: {stats.labels_preserved_selected}")
             print(f"Меток записано: {stats.xmp_written}")
             print(f"Встроено в исходные файлы: {stats.embedded_xmp_written}")
             print(f"  из них JPG/JPEG: {stats.jpeg_embedded_written}")

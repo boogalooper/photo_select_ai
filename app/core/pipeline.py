@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import os
 import tempfile
-from app.analysis.rejects import assess_block
+from app.analysis.rejects import assess_block, reject_settings
 import gc
 import logging
 import queue
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.analysis.factory import create_face_analyzer
+from app.analysis.face_insightface import _provider_has_gpu
 from app.analysis.grouping import (
     has_group_face_count,
     looks_like_group_series,
@@ -39,7 +40,7 @@ from app.core.series import (
     portrait_pose_difference,
 )
 from app.utils.cleanup import cleanup_temp
-from app.xmp.writer import XmpWriter
+from app.xmp.writer import XmpWriter, existing_label_policy
 
 ProgressCallback = Callable[[float, str], None]
 MessageCallback = Callable[[str], None]
@@ -65,6 +66,7 @@ class AnalysisPipeline:
         self._pair_preview_fallbacks: dict[Path, Path] = {}
         self._preview_source_lock = threading.Lock()
         self._active_stats: RunStats | None = None
+        self._gpu_backend_active: bool | None = None
 
 
     def _emit_progress(self, value: float, message: str) -> None:
@@ -159,6 +161,29 @@ class AnalysisPipeline:
                 resources.setdefault(self._metadata_resource_key(photo), []).append(photo)
 
         resource_keys = sorted(resources)
+        policy = existing_label_policy(self.config)
+        if policy == "preserve":
+            # Complete the read-only preflight before writing anything. A label
+            # on any member of a RAW+JPEG resource protects the whole resource.
+            protected_keys = set()
+            for key in resource_keys:
+                self._check_cancelled()
+                if key not in plan:
+                    continue
+                try:
+                    if any(writer.has_existing_label(photo) for photo in resources[key]):
+                        protected_keys.add(key)
+                except Exception as exc:
+                    raise AnalysisIncompleteError(
+                        f"Не удалось проверить существующую метку: {resources[key][0].path}. "
+                        "Метки не изменялись."
+                    ) from exc
+            self._check_cancelled()
+            for key in protected_keys:
+                plan.pop(key, None)
+            stats.labels_preserved_selected += len(protected_keys)
+            self.message(f"Сохранение меток: выбранных ресурсов с существующей меткой={len(protected_keys)}")
+        self._check_cancelled()  # last cancellation point before metadata writes
         total = max(1, len(resource_keys))
         metadata_error_keys: set[str] = set()
         self.message(
@@ -166,8 +191,10 @@ class AnalysisPipeline:
             "после начала commit отмена применяется только к следующему запуску."
         )
 
-        self.message("Обновление меток для выбранных действий.")
-        for completed, key in enumerate(resource_keys, start=1):
+        self.message("Обновление меток для выбранных действий." if policy == "update"
+                     else "Существующие метки сохраняются; новые записываются только на кадрах без метки.")
+        cleanup_keys = resource_keys if policy == "update" else []
+        for completed, key in enumerate(cleanup_keys, start=1):
             physical = sorted(
                 resources[key],
                 key=lambda photo: (
@@ -323,7 +350,7 @@ class AnalysisPipeline:
     def _parallel_face_workers(self) -> int:
         """Number of independent InsightFace analyzers requested by the user."""
         runtime = self.config.get("runtime", {})
-        if not bool(runtime.get("parallel_face_analysis", False)):
+        if not self._gpu_requested() or not bool(runtime.get("parallel_face_analysis", False)):
             return 1
         try:
             value = int(runtime.get("parallel_face_workers", 2))
@@ -331,8 +358,12 @@ class AnalysisPipeline:
             value = 2
         return max(2, min(4, value))
 
+    def _gpu_requested(self) -> bool:
+        return (self._gpu_backend_active is not False and
+                str(self.config.get("analysis", {}).get("insightface_provider", "auto")).lower() != "cpu")
+
     def _gpu_memory_safe_mode(self) -> bool:
-        return bool(self.config.get("runtime", {}).get("gpu_memory_safe_mode", True))
+        return self._gpu_requested() and bool(self.config.get("runtime", {}).get("gpu_memory_safe_mode", True))
 
     def _secondary_face_workers(self) -> int:
         """Worker cap for the final Group gaze stage.
@@ -366,6 +397,9 @@ class AnalysisPipeline:
         self, config: dict, label: str, *, max_workers: int | None = None
     ) -> tuple[list, str]:
         """Create one or more independent analyzers, degrading gracefully."""
+        if self._gpu_backend_active is False:
+            config = deepcopy(config)
+            config.setdefault("analysis", {})["insightface_provider"] = "cpu"
         requested_by_user = self._parallel_face_workers()
         requested = requested_by_user
         if max_workers is not None:
@@ -387,9 +421,17 @@ class AnalysisPipeline:
                     config,
                     message=self.message if worker_no == 1 else None,
                 )
+                gpu_active = _provider_has_gpu(analyzer.providers)
+                if analyzers and not gpu_active:
+                    analyzer.close()
+                    self.message(f"{label}: дополнительная CUDA-сессия недоступна, продолжаю с {len(analyzers)} сессиями.")
+                    break
                 analyzers.append(analyzer)
                 if not backend_name:
                     backend_name = backend
+                    self._gpu_backend_active = gpu_active
+                    if not gpu_active:
+                        break
             except Exception as exc:
                 if not analyzers:
                     raise
@@ -507,9 +549,11 @@ class AnalysisPipeline:
             executor.shutdown(wait=True, cancel_futures=True)
 
     def run(self, folder: Path) -> tuple[RunStats, list[Selection]]:
+        reject_limits = reject_settings(self.config.get("rejects")) if self.config["runtime"].get("mark_rejects", False) else None
         stats = RunStats(run_mode=self.mode)
         selections: list[Selection] = []
         self._active_stats = stats
+        self._gpu_backend_active = None
         if self.config["runtime"].get("cleanup_temp_on_start", True):
             cleanup_temp()
 
@@ -641,6 +685,8 @@ class AnalysisPipeline:
                 # Release every primary analyzer before creating the more
                 # demanding high-resolution stage. Parallel mode therefore
                 # multiplies VRAM only within one stage, not across stages.
+                if analyzers:
+                    self._gpu_backend_active = _provider_has_gpu(analyzers[0].providers)
                 self._close_analyzer_pool(analyzers)
 
             if stats.analysis_errors:
@@ -665,7 +711,7 @@ class AnalysisPipeline:
             if marking:
                 for block in all_candidate_assessments:
                     assess_block(stabilize_group_frame_order(block) if self.mode == "group" else block,
-                                 self.mode, self._check_cancelled, self.config.get("rejects"))
+                                 self.mode, self._check_cancelled, reject_limits)
                     rejected.update((self._metadata_resource_key(f.photo), f) for f in block if f.reject_reason)
             if choose and self.mode == "group":
                 self._run_group_mode(all_candidate_assessments, writer, stats, selections)
@@ -702,7 +748,7 @@ class AnalysisPipeline:
             metadata_plan = self._build_metadata_plan(selections)
             protected = set()
             if marking:
-                if not choose:
+                if not choose and existing_label_policy(self.config) == "update":
                     for photo in metadata_photos:
                         self._check_cancelled()
                         key = self._metadata_resource_key(photo)
@@ -730,7 +776,7 @@ class AnalysisPipeline:
                         rows.writerow(["Файл", "Причины", "Результат"])
                         for key, frame in sorted(rejected.items()):
                             role = metadata_plan.get(key)
-                            status = {"reject":"Брак", "yellow":"YELLOW — донор", "red":"RED"}.get(role, "Сохранена прежняя метка")
+                            status = {"reject":"Брак", "yellow":"YELLOW — донор", "red":"RED"}.get(role, "Существующая метка сохранена")
                             rows.writerow([frame.photo.path.relative_to(folder), frame.reject_reason, status])
                     except BaseException:
                         report.close()
@@ -1221,6 +1267,7 @@ class AnalysisPipeline:
             if (
                 recycle_every <= 0
                 or not attention_analyzers
+                or not _provider_has_gpu(attention_analyzers[0].providers)
                 or attention_config is None
                 or group_idx >= len(group_like)
                 or group_idx % recycle_every != 0

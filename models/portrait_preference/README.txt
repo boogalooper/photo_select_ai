@@ -27,4 +27,8 @@ ranks frames only inside one portrait series / linked child after the technical
 filter. If reliable FBP coverage is insufficient, the legacy portrait score is
 used as a deterministic fallback.
 
-This build is intended only for personal, non-commercial use.
+Photo Select AI is intended for non-commercial research. The pinned upstream
+repository is MIT-licensed; separate rights to its pretrained weights and
+training data have not been independently confirmed. InsightFace pretrained
+weights are restricted to non-commercial research. Redistribution requires
+checking the applicable terms. See the project README for source links.

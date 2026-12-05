@@ -8,12 +8,12 @@ from typing import Any
 from app.paths import ROOT
 DEFAULT_CONFIG_PATH = ROOT / "config" / "default.json"
 UI_STATE_PATH = ROOT / "config" / "ui_state.json"
-UI_STATE_VERSION = 21
+UI_STATE_VERSION = 22
 
 # Values that are safe to preserve when an unknown/very old UI-state schema is
 # encountered. Algorithm thresholds intentionally reset to current defaults.
 _STABLE_UI_STATE_KEYS = {
-    "folder", "mode", "scheme", "custom_red", "custom_yellow",
+    "folder", "mode", "scheme", "custom_red", "custom_yellow", "existing_label_policy",
     "advanced_visible", "insightface_provider", "cuda_conv_algo",
     "cuda_fallback", "cpu_workers", "portrait_preference_model",
 }
@@ -41,7 +41,7 @@ def load_ui_state() -> dict[str, Any]:
 
         if version == UI_STATE_VERSION:
             return value
-        if version in {18, 19, 20}:
+        if version in {18, 19, 20, 21}:
             # The immediately preceding UI schema uses compatible controls. Mark
             # the schema migrated so later versions can make explicit choices.
             migrated = dict(value)

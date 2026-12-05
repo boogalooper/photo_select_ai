@@ -40,7 +40,7 @@ def signature(analyzer, edge, half):
             packages[package] = version(package)
         except PackageNotFoundError:
             pass
-    payload = [2, mode, edge, half, analyzer.backend_name, config["analysis"],
+    payload = [3, mode, edge, half, analyzer.backend_name, config["analysis"],
                geometry, preference, packages, models]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 

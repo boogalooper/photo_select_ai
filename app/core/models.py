@@ -60,6 +60,11 @@ class FaceAssessment:
     head_yaw_deg: float = 0.0
     head_pitch_deg: float = 0.0
     head_pose_confidence: float = 0.0
+    # Independent optional measurements for reject criteria only.
+    normalized_face_sharpness: float | None = None
+    exposure_mean: float | None = None
+    exposure_white_fraction: float | None = None
+    exposure_black_fraction: float | None = None
 
     @property
     def eyes_open_score(self) -> float:
@@ -155,6 +160,7 @@ class RunStats:
     portrait_boundary_guard_proposals: int = 0
     portrait_boundary_guard_splits: int = 0
     labels_cleared_before_run: int = 0
+    labels_preserved_selected: int = 0
     scan_exif_reads: int = 0
     scan_exif_cache_hits: int = 0
     scan_time_from_exif: int = 0

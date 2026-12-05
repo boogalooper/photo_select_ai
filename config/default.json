@@ -112,7 +112,10 @@
   },
   "xmp": {
     "scheme": "bridge",
+    "existing_label_policy": "update",
     "reject_label": "Review",
+    "bridge_reject": "Review",
+    "lightroom_reject": "Blue",
     "bridge_red": "Select",
     "lightroom_red": "Red",
     "custom_red": "Select",
@@ -125,7 +128,23 @@
   "rejects": {
     "face_sharpness": 0.18,
     "eye_sharpness": 0.25,
-    "preview_sharpness": 0.045
+    "preview_sharpness": 0.045,
+    "sharpness_enabled": true,
+    "size_normalization_enabled": false,
+    "relative_sharpness_enabled": false,
+    "relative_sharpness_drop": 0.4,
+    "closed_eyes_enabled": true,
+    "closed_eyes_threshold": 0.24,
+    "head_turn_enabled": true,
+    "portrait_yaw_deg": 72.0,
+    "group_yaw_deg": 53.0,
+    "pitch_deg": 48.0,
+    "expression_enabled": true,
+    "expression_preset": "standard",
+    "overexposure_enabled": false,
+    "underexposure_enabled": false,
+    "exposure_preset": "obvious",
+    "group_defective_fraction": 0.4
   },
   "runtime": {
     "choose_best": true,

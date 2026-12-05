@@ -8,13 +8,17 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from app import __version__
-from app.analysis.rejects import SHARPNESS_DEFAULTS
+from app.analysis.rejects import SHARPNESS_DEFAULTS, REJECT_OPTIONS_DEFAULTS, REJECT_RANGES, reject_settings
 from app.paths import ROOT
 from app.core.config import UI_STATE_VERSION, load_ui_state, merged_config, save_ui_state
 from app.core.pipeline import AnalysisPipeline, CancelledError
 from app.core.scanner import count_supported_photos
 from app.gui.tooltip import ToolTip
+from app.gui.app_icon import prepare_taskbar, set_window_icon
 from app.utils.hardware import detect_hardware
+from app.xmp.writer import red_label_value, yellow_label_value, reject_label_value, existing_label_policy
+
+LABEL_POLICIES = {"update": "Обновлять метки действий", "preserve": "Сохранять существующие"}
 
 
 REJECT_SHARPNESS_PRESETS = {
@@ -22,6 +26,15 @@ REJECT_SHARPNESS_PRESETS = {
     "Стандартная": {"face_sharpness": 0.24, "eye_sharpness": 0.32, "preview_sharpness": 0.06},
     "Строгая": {"face_sharpness": 0.30, "eye_sharpness": 0.38, "preview_sharpness": 0.075},
 }
+
+
+REJECT_SENSITIVITY_LABELS = {
+    "obvious": "Только явные дефекты",
+    "standard": "Стандартная",
+    "strict": "Строгая",
+}
+REJECT_PERCENT_KEYS = {"relative_sharpness_drop", "group_defective_fraction"}
+REJECT_PRESET_KEYS = {"expression_preset", "exposure_preset"}
 
 
 SERIES_PROFILES: dict[str, dict[str, object]] = {
@@ -126,7 +139,9 @@ def _normalize_preference_model_label(value: object, personal_available: bool) -
 
 class MainWindow(tk.Tk):
     def __init__(self, config: dict, initial_folder: str | None = None):
+        prepare_taskbar()
         super().__init__()
+        self.app_icon_loaded = set_window_icon(self)
         self.title(f"Photo Select AI v{__version__} — портреты и группы")
         # Group quick-start has two additional option rows.  Use a taller
         # default on normal desktop displays, but never force the window beyond
@@ -155,6 +170,9 @@ class MainWindow(tk.Tk):
         self._yellow_option_widgets: list[tk.Widget] = []
         self._custom_red_widgets: list[tk.Widget] = []
         self._custom_yellow_widgets: list[tk.Widget] = []
+        self._custom_reject_widgets: list[tk.Widget] = []
+        self._cuda_candidate: bool | None = None
+        self._gpu_control_widgets: list[tk.Widget] = []
         self._parallel_face_option_widgets: list[tk.Widget] = []
         self._gpu_memory_safe_option_widgets: list[tk.Widget] = []
         self._gpu_secondary_worker_widgets: list[tk.Widget] = []
@@ -172,21 +190,50 @@ class MainWindow(tk.Tk):
         self.group_preview_var = tk.IntVar(value=int(saved("group_preview", config["preview"].get("group_long_edge", 3200))))
         self.choose_var = tk.BooleanVar(value=saved("choose_best", True))
         self.reject_var = tk.BooleanVar(value=saved("mark_rejects", False))
-        reject_thresholds = SHARPNESS_DEFAULTS | config.get("rejects", {})
+        reject_thresholds = reject_settings(config.get("rejects"), tolerant=True)
         previous_preset = saved("reject_sharpness_preset", "")
         if previous_preset not in REJECT_SHARPNESS_PRESETS:
             previous_preset = min(
                 REJECT_SHARPNESS_PRESETS,
                 key=lambda name: sum(
-                    (saved(f"reject_{key}", reject_thresholds[key]) - threshold) ** 2
+                    (reject_settings({key: saved(f"reject_{key}", reject_thresholds[key])}, tolerant=True)[key] - threshold) ** 2
                     for key, threshold in REJECT_SHARPNESS_PRESETS[name].items()
                 ),
             )
         self.reject_sharpness_preset_var = tk.StringVar(value=previous_preset)
-        self.reject_label_var = tk.StringVar(value=saved("reject_label", "Review"))
+        self.reject_label_var = tk.StringVar(value=saved("reject_label", config["xmp"].get("reject_label", "Review")))
+        self.reject_option_vars = {}
+        self._reject_dependent_widgets = []
+        for key, default in REJECT_OPTIONS_DEFAULTS.items():
+            value = reject_thresholds[key]
+            # UI state stores percentages as percentages and translated preset labels.
+            if key in REJECT_PERCENT_KEYS:
+                value *= 100
+            elif key in REJECT_PRESET_KEYS:
+                value = REJECT_SENSITIVITY_LABELS[value]
+            candidate = saved(f"reject_option_{key}", value)
+            if isinstance(default, bool):
+                var = tk.BooleanVar(value=candidate if isinstance(candidate, bool) else value)
+            elif key in REJECT_PRESET_KEYS:
+                var = tk.StringVar(value=candidate if candidate in REJECT_SENSITIVITY_LABELS.values() else value)
+            else:
+                try:
+                    candidate = float(candidate)
+                    lo, hi = REJECT_RANGES[key]
+                    factor = 100 if key in REJECT_PERCENT_KEYS else 1
+                    if not lo * factor <= candidate <= hi * factor:
+                        candidate = value
+                except (TypeError, ValueError):
+                    candidate = value
+                var = tk.DoubleVar(value=candidate)
+            self.reject_option_vars[key] = var
         self.scheme_var = tk.StringVar(value=saved("scheme", config["xmp"]["scheme"]))
+        default_policy = existing_label_policy(config)
+        self.label_policy_var = tk.StringVar(value=LABEL_POLICIES.get(
+            saved("existing_label_policy", default_policy), LABEL_POLICIES[default_policy]))
         self.custom_red_var = tk.StringVar(value=saved("custom_red", config["xmp"]["custom_red"]))
         self.custom_yellow_var = tk.StringVar(value=saved("custom_yellow", config["xmp"].get("custom_yellow", "Second")))
+        self._preset_label_vars = {role: tk.StringVar() for role in ("red", "yellow", "reject")}
         self.group_find_candidates_var = tk.BooleanVar(value=bool(saved("group_find_candidates", config.get("group", {}).get("find_headswap_candidates", True))))
         self.group_max_extra_var = tk.IntVar(value=int(saved("group_max_extra", config.get("group", {}).get("max_extra_candidates", 3))))
         self.group_min_extra_var = tk.IntVar(value=int(saved("group_min_extra", config.get("group", {}).get("min_extra_candidates", 1))))
@@ -323,7 +370,12 @@ class MainWindow(tk.Tk):
         self.scheme_var.trace_add("write", lambda *_: self._apply_context_states())
         self.parallel_face_analysis_var.trace_add("write", lambda *_: self._apply_context_states())
         self.gpu_memory_safe_mode_var.trace_add("write", lambda *_: self._apply_context_states())
+        self.provider_var.trace_add("write", lambda *_: self._apply_context_states())
         self._apply_context_states()
+        for key, var in self.reject_option_vars.items():
+            if key.endswith("_enabled"):
+                var.trace_add("write", lambda *_: self._update_reject_widgets())
+        self._update_reject_widgets()
         self.series_profile_var.set(self._infer_series_profile())
         self._update_profile_descriptions()
         self._install_profile_traces()
@@ -509,7 +561,7 @@ class MainWindow(tk.Tk):
         groups.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(4, 6))
         ttk.Label(
             groups,
-            text="Перед оценкой моделью предпочтений: открытые глаза, допустимый поворот головы, резкость и техническое качество проверяются раньше.",
+            text="Перед сравнением дублей по модели предпочтений проверяются открытость глаз, положение головы, резкость и техническое качество.",
             wraplength=820,
         ).grid(row=0, column=0, columnspan=7, sticky="w", pady=(0, 4))
         ttk.Label(groups, text="Мин. лиц в группе:").grid(row=1, column=0, sticky="w", pady=1)
@@ -544,19 +596,143 @@ class MainWindow(tk.Tk):
         self._numeric_specs.append((self.group_head_turn_var, "Допустимый поворот головы", 0.0, 90.0))
 
     def _build_reject_settings(self, tab):
-        tab.columnconfigure(1, weight=1)
-        self._combo_row(
-            tab, 0, "Чувствительность к нерезкости", self.reject_sharpness_preset_var,
-            tuple(REJECT_SHARPNESS_PRESETS),
-            "«Только явный смаз» использует прежние пороги. «Стандартная» повышает чувствительность, "
-            "а «Строгая» чаще помечает пограничные кадры.",
-        )
-        ttk.Label(
-            tab,
-            text=("При включённой пометке брака отмеченные кадры исключаются из выбора основного дубля. "
-                  "В группах кадр с браком может пригодиться как донор лица."),
-            wraplength=630,
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        tab.columnconfigure(0, weight=1)
+        v = self.reject_option_vars
+        ttk.Label(tab, text=("Эти критерии применяются только при действии «Помечать брак». "
+                            "Они не меняют оценки пригодности дублей. Брак не может быть основным кадром, "
+                            "но в группах может пригодиться как донор лица."),
+                  wraplength=640).pack(anchor="w", pady=(0, 7))
+
+        def section(title):
+            frame = ttk.LabelFrame(tab, text=title, padding=7)
+            frame.pack(fill="x", pady=(0, 6))
+            frame.columnconfigure(0, minsize=224)
+            frame.columnconfigure(3, weight=1)
+            return frame
+
+        def check(frame, row, key, label, tip, dependencies=()):
+            widget = ttk.Checkbutton(frame, text=label, variable=v[key])
+            widget.grid(row=row, column=0, columnspan=2, sticky="w", pady=3)
+            ToolTip(widget, tip)
+            if dependencies:
+                self._reject_dependent_widgets.append((tuple(dependencies), [widget]))
+            return row + 1
+
+        def dependent(frame, row, keys, build):
+            end = build()
+            self._reject_dependent_widgets.append((tuple(keys), self._grid_row_widgets(frame, row)))
+            return end
+
+        def spin(frame, row, key, label, step, tip, dependencies=()):
+            lo, hi = REJECT_RANGES[key]
+            factor = 100 if key in REJECT_PERCENT_KEYS else 1
+            return dependent(frame, row, dependencies, lambda: self._spin_row(
+                frame, row, label, v[key], lo * factor, hi * factor, step, tip))
+
+        sharp = section("Резкость")
+        row = check(sharp, 0, "sharpness_enabled", "Нерезкость", "Проверка резкости лица, глаз и кадра без лиц.")
+        row = dependent(sharp, row, ("sharpness_enabled",), lambda: self._combo_row(
+            sharp, row, "Чувствительность:", self.reject_sharpness_preset_var,
+            tuple(REJECT_SHARPNESS_PRESETS), "«Только явный смаз» — наиболее мягкая проверка. «Стандартная» — отбраковывает больше нерезких кадров. «Строгая» — наиболее требовательна к резкости."))
+        row = check(sharp, row, "size_normalization_enabled", "Учитывать размер лица",
+                    "Для лиц размером не менее 96 пикселей по короткой стороне дополнительно измеряется резкость при приведении к этому размеру. "
+                    "Может защитить кадр от ложной отбраковки, не увеличивает маленькие лица.", ("sharpness_enabled",))
+        row = check(sharp, row, "relative_sharpness_enabled", "Сравнивать резкость с соседними дублями",
+                    "Сравнивает резкость с минимум двумя соседними дублями того же человека при сходном масштабе, положении головы и открытых глазах.", ("sharpness_enabled",))
+        spin(sharp, row, "relative_sharpness_drop", "Снижение резкости, %:", 5,
+             "Резкость лица и глаз должна быть ниже медианы подходящих соседних дублей на указанную долю.",
+             ("sharpness_enabled", "relative_sharpness_enabled"))
+
+        eyes = section("Глаза")
+        row = check(eyes, 0, "closed_eyes_enabled", "Закрытые глаза", "Оба глаза ниже порога при надёжных опорных точках.")
+        spin(eyes, row, "closed_eyes_threshold", "Порог открытости:", .01,
+             "Чем выше порог, тем больше кадров с прищуром может считаться браком.", ("closed_eyes_enabled",))
+
+        head = section("Положение головы")
+        row = check(head, 0, "head_turn_enabled", "Сильный поворот / наклон головы", "Углы учитываются только при надёжной оценке позы.")
+        for key, label in (("portrait_yaw_deg", "Поворот в портретах, °:"),
+                           ("group_yaw_deg", "Поворот в группах, °:"), ("pitch_deg", "Наклон вверх / вниз, °:")):
+            row = spin(head, row, key, label, 1, "Брак при достижении указанного угла.", ("head_turn_enabled",))
+
+        expr = section("Мимика")
+        row = check(expr, 0, "expression_enabled", "Неудачное выражение лица", "Учитывает мимику и оценку выбранной модели предпочтений. Дефект подтверждается сравнением с более удачными дублями того же человека.")
+        dependent(expr, row, ("expression_enabled",), lambda: self._combo_row(
+            expr, row, "Чувствительность:", v["expression_preset"], tuple(REJECT_SENSITIVITY_LABELS.values()),
+            "«Только явные дефекты» — существенное отставание от удачных дублей. «Стандартная» — умеренная чувствительность. «Строгая» — учитывает менее выраженные дефекты. Требуются надёжная оценка модели предпочтений и минимум два совпадающих дубля."))
+
+        exposure = section("Экспозиция")
+        row = check(exposure, 0, "overexposure_enabled", "Пересвет лица", "Доля почти белых пикселей и высокая средняя яркость центральной области лица.")
+        row = check(exposure, row, "underexposure_enabled", "Недодержка лица", "Доля почти чёрных пикселей и низкая средняя яркость центральной области лица.")
+        dependent(exposure, row, ("overexposure_enabled|underexposure_enabled",), lambda: self._combo_row(
+            exposure, row, "Чувствительность:", v["exposure_preset"], tuple(REJECT_SENSITIVITY_LABELS.values()),
+            "Оценка яркости центральной области лица по превью. «Только явные дефекты» — сильные нарушения экспозиции; «Стандартная» и «Строгая» выявляют менее выраженные нарушения. Фон не учитывается. Проверка экспериментальная."))
+
+        group = section("Групповые фотографии")
+        spin(group, 0, "group_defective_fraction", "Лиц с дефектами, %:", 5,
+             "Кадр считается браком, если доля лиц с дефектами достигает этого порога. Каждое лицо учитывается один раз независимо от числа дефектов.")
+        ttk.Button(tab, text="Восстановить настройки брака", command=self._reset_reject_settings).pack(anchor="w", pady=(4, 8))
+
+    def _update_reject_widgets(self):
+        for dependencies, widgets in self._reject_dependent_widgets:
+            enabled = all(any(self.reject_option_vars[k].get() for k in dep.split("|")) for dep in dependencies)
+            self._set_widgets_enabled(widgets, enabled)
+
+    def _reject_inactive_keys(self):
+        v = self.reject_option_vars
+        if not self.reject_var.get():
+            return set(REJECT_OPTIONS_DEFAULTS)
+        inactive = set()
+        for enabled, children in (
+            ("sharpness_enabled", ("size_normalization_enabled", "relative_sharpness_enabled", "relative_sharpness_drop")),
+            ("relative_sharpness_enabled", ("relative_sharpness_drop",)),
+            ("closed_eyes_enabled", ("closed_eyes_threshold",)),
+            ("head_turn_enabled", ("portrait_yaw_deg", "group_yaw_deg", "pitch_deg")),
+            ("expression_enabled", ("expression_preset",)),
+        ):
+            if not v[enabled].get():
+                inactive.update(children)
+        if not (v["overexposure_enabled"].get() or v["underexposure_enabled"].get()):
+            inactive.add("exposure_preset")
+        if self.mode_var.get() == "portrait":
+            inactive.update(("group_defective_fraction", "group_yaw_deg"))
+        else:
+            inactive.add("portrait_yaw_deg")
+        return inactive
+
+    def _reject_config(self):
+        result = dict(REJECT_SHARPNESS_PRESETS[self.reject_sharpness_preset_var.get()])
+        labels = {label: key for key, label in REJECT_SENSITIVITY_LABELS.items()}
+        inactive = self._reject_inactive_keys()
+        for key, var in self.reject_option_vars.items():
+            try:
+                value = var.get()
+                if key in REJECT_PERCENT_KEYS:
+                    value /= 100
+                elif key in REJECT_PRESET_KEYS:
+                    value = labels[value]
+                result[key] = reject_settings({key: value})[key]
+            except (tk.TclError, KeyError, ValueError, TypeError):
+                if key not in inactive:
+                    raise
+                result[key] = REJECT_OPTIONS_DEFAULTS[key]
+        return result
+
+    def _reset_reject_settings(self, save=True):
+        c = self.base_config
+        limits = reject_settings(c.get("rejects"), tolerant=True)
+        preset = min(REJECT_SHARPNESS_PRESETS, key=lambda name: sum(
+            (limits[k] - threshold) ** 2 for k, threshold in REJECT_SHARPNESS_PRESETS[name].items()))
+        self.reject_sharpness_preset_var.set(preset)
+        for key, var in self.reject_option_vars.items():
+            value = limits[key]
+            if key in REJECT_PERCENT_KEYS:
+                value *= 100
+            elif key in REJECT_PRESET_KEYS:
+                value = REJECT_SENSITIVITY_LABELS[value]
+            var.set(value)
+        if save:
+            self.status_var.set("Настройки брака восстановлены")
+            self._save_current_ui_state()
 
     def _build_label_settings(self, tab):
         row = 0
@@ -574,7 +750,7 @@ class MainWindow(tk.Tk):
             row,
             "Название красной метки:",
             self.custom_red_var,
-            "Используется только при схеме custom. Введите точное название красной метки из Adobe Bridge Preferences → Labels.",
+            "Название красной метки определяется схемой. При custom введите точное название из настроек Adobe.",
         )
         self._custom_red_widgets.extend(self._grid_row_widgets(tab, custom_red_row))
         custom_yellow_row = row
@@ -583,10 +759,23 @@ class MainWindow(tk.Tk):
             row,
             "Название жёлтой метки:",
             self.custom_yellow_var,
-            "Используется для групп и для портретного режима разных поз. При схеме custom введите точное название жёлтой метки.",
+            "Название жёлтой метки определяется схемой. При custom введите точное название из настроек Adobe.",
         )
         self._custom_yellow_widgets.extend(self._grid_row_widgets(tab, custom_yellow_row))
-        self._entry_row(tab, row, "Метка брака:", self.reject_label_var, "Название синей метки из настроек Bridge.")
+        reject_row = row
+        row = self._entry_row(
+            tab, row, "Название метки брака:", self.reject_label_var,
+            "Синяя метка: Review в Bridge, Blue в Lightroom. При custom введите точное название из настроек Adobe.",
+        )
+        self._custom_reject_widgets.extend(self._grid_row_widgets(tab, reject_row))
+        self._combo_row(
+            tab, row, "Существующие метки:", self.label_policy_var,
+            tuple(LABEL_POLICIES.values()),
+            "Обновлять метки действий — удалить метки включённых действий и записать результаты; "
+            "на выбранных кадрах другие метки могут быть заменены. Сохранять существующие — "
+            "не удалять и не заменять никакие цветовые метки; новые ставятся только на кадры без метки. "
+            "Рейтинг, ключевые слова и настройки обработки не очищаются.",
+        )
 
     def _build_choice_tab(self, tab):
         tab.columnconfigure(1, weight=1)
@@ -596,15 +785,14 @@ class MainWindow(tk.Tk):
             text=(
                 "Сначала отбраковываются закрытые глаза, нерезкость и плохое "
                 "техническое качество; поворот головы разрешён. Только после этого пригодные кадры "
-                "сравниваются по выбранной модели предпочтений. Старые веса глаз/резкости/улыбки больше не "
-                "являются пользовательскими настройками и используются лишь как фиксированный fallback, "
-                "когда модель предпочтений недостаточно надёжна."
+                "сравниваются по выбранной модели предпочтений. Если её оценка недостаточно надёжна, "
+                "используется встроенная оценка качества лица."
             ),
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
         ttk.Label(
             tab,
-            text="Модель оценки лиц является общей для портретов и групп и выбирается в Настройки → Общие / GPU.",
+            text="Модель оценки лиц выбирается в разделе «Общие / GPU».",
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8)); row += 1
         row = self._section(tab, row, "Пригодность")
@@ -614,7 +802,7 @@ class MainWindow(tk.Tk):
         )
         ttk.Label(
             tab,
-            text="Минимальная резкость глаз/лица и техническое качество задаются проверенными внутренними порогами и всегда проверяются до оценки привлекательности.",
+            text="Минимальная резкость глаз и лица, а также техническое качество проверяются по встроенным порогам перед сравнением по модели предпочтений.",
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
@@ -727,21 +915,21 @@ class MainWindow(tk.Tk):
 
         r = row
         row = self._spin_row(tab, row, "Sequential — порог сходства личности:", self.sequential_similarity_var, 0.20, 0.80, 0.01,
-            "Только sequential. По умолчанию 0.42. Выше → легче считать соседние кадры одним ребёнком; слишком высокое значение может склеить похожих детей.")
+            "По умолчанию 0.42. Выше → легче считать соседние кадры одним ребёнком; слишком высокое значение может склеить похожих детей.")
         self._sequential_only_widgets.extend(self._grid_row_widgets(tab, r))
         r = row
         row = self._spin_row(tab, row, "Sequential — кадров для подтверждения смены:", self.sequential_confirm_frames_var, 1, 6, 1,
-            "Только sequential. По умолчанию 2. Больше → устойчивее к одному плохому embedding, но граница серии подтверждается медленнее.")
+            "По умолчанию 2. Больше → устойчивее к одному плохому embedding, но граница серии подтверждается медленнее.")
         self._sequential_only_widgets.extend(self._grid_row_widgets(tab, r))
 
         row = self._section(tab, row, "Параметры только DBSCAN")
         for label, var, lo, hi, inc, help_text in [
-            ("DBSCAN distance:", self.dbscan_distance_var, 0.10, 0.60, 0.01, "Только dbscan. Рекомендуется: 0.25–0.30; по умолчанию 0.27. Меньше → строже разделяет похожих детей, но может дробить одного."),
-            ("DBSCAN минимум кадров:", self.dbscan_min_samples_var, 1, 5, 1, "Только dbscan. Рекомендуется: 2. Одиночная embedding не становится устойчивым кластером."),
-            ("DBSCAN — объединение соседних фрагментов:", self.segment_merge_distance_var, 0.20, 0.50, 0.01, "Только dbscan. По умолчанию 0.32. Более мягкий второй порог для соседних фрагментов одного ребёнка."),
-            ("DBSCAN — мин. уверенных кадров серии:", self.min_confirmed_frames_var, 1, 6, 1, "Только dbscan. Рекомендуется: 2. Отсекает одиночные false-positive."),
-            ("DBSCAN — порог подтверждения лица:", self.confirm_det_thresh_var, 0.20, 0.90, 0.05, "Только dbscan. Рекомендуется: 0.40–0.55; по умолчанию 0.45."),
-            ("DBSCAN — мин. площадь подтверждающего лица, %:", self.confirm_face_min_pct_var, 0.01, 2.0, 0.01, "Только dbscan. Рекомендуется: 0.05–0.15%; по умолчанию 0.05%."),
+            ("DBSCAN distance:", self.dbscan_distance_var, 0.10, 0.60, 0.01, "Рекомендуется: 0.25–0.30; по умолчанию 0.27. Меньше → строже разделяет похожих детей, но может дробить одного."),
+            ("DBSCAN минимум кадров:", self.dbscan_min_samples_var, 1, 5, 1, "Рекомендуется: 2. Одиночная embedding не становится устойчивым кластером."),
+            ("DBSCAN — объединение соседних фрагментов:", self.segment_merge_distance_var, 0.20, 0.50, 0.01, "По умолчанию 0.32. Более мягкий второй порог для соседних фрагментов одного ребёнка."),
+            ("DBSCAN — мин. уверенных кадров серии:", self.min_confirmed_frames_var, 1, 6, 1, "Рекомендуется: 2. Отсекает одиночные false-positive."),
+            ("DBSCAN — порог подтверждения лица:", self.confirm_det_thresh_var, 0.20, 0.90, 0.05, "Рекомендуется: 0.40–0.55; по умолчанию 0.45."),
+            ("DBSCAN — мин. площадь подтверждающего лица, %:", self.confirm_face_min_pct_var, 0.01, 2.0, 0.01, "Рекомендуется: 0.05–0.15%; по умолчанию 0.05%."),
         ]:
             r = row
             row = self._spin_row(tab, row, label, var, lo, hi, inc, help_text)
@@ -789,17 +977,17 @@ class MainWindow(tk.Tk):
 
         row = self._section(tab, row, "Общие для обоих методов")
         row = self._spin_row(tab, row, "Допуск кадров без embedding:", self.no_face_tolerance_var, 0, 8, 1,
-            "Используется обоими методами. Рекомендуется: 2–4; по умолчанию 3.")
+            "Сколько кадров без признаков лица допускается внутри серии. Рекомендуется: 2–4; по умолчанию 3.")
         row = self._spin_row(tab, row, "Макс. пауза внутри блока, сек:", self.gap_var, 0.3, 60.0, 0.5,
             "Граница предварительного временного блока. По умолчанию 12 с.")
         row = self._spin_row(tab, row, "Макс. пропуск номера файла:", self.name_gap_var, 1, 30, 1,
-            "Общий параметр. По умолчанию 5. Увеличьте, если часть кадров удалена.")
+            "По умолчанию 5. Увеличьте, если часть кадров удалена.")
         row = self._spin_row(tab, row, "Объединение через паузу, сек:", self.cross_merge_seconds_var, 0.0, 180.0, 5.0,
-            "После любого из двух методов соседние серии могут быть снова объединены по identity. 0 отключает этот этап.")
+            "Максимальная пауза для объединения соседних серий одного человека. 0 отключает этот этап.")
         row = self._spin_row(tab, row, "Дистанция объединения через паузу:", self.cross_merge_distance_var, 0.15, 0.45, 0.01,
-            "Общий финальный порог объединения соседних серий; по умолчанию 0.30.")
+            "Максимальная дистанция между признаками лиц при объединении соседних серий; по умолчанию 0.30.")
         row = self._spin_row(tab, row, "Мин. кадров итоговой серии:", self.min_frames_var, 1, 20, 1,
-            "Общий финальный фильтр. Рекомендуется 2. Для настоящих одиночных портретов можно поставить 1.")
+            "Минимальное число кадров в серии. Рекомендуется 2; для одиночных портретов можно поставить 1.")
         ttk.Button(tab, text="Восстановить базовые параметры серий", command=lambda: self._apply_series_profile("Сбалансированный")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
     def _build_portrait_detector_advanced(self, tab):
@@ -821,22 +1009,22 @@ class MainWindow(tk.Tk):
         row = self._spin_row(tab, row, "preview, длинная сторона:", self.group_preview_var, 1600, 6000, 128,
             "По умолчанию 3200. Больше → лучше распознаются дальние лица, но медленнее декодирование.")
         row = self._spin_row(tab, row, "размер детектора, px:", self.group_det_size_var, 512, 2048, 32,
-            "По умолчанию 1024. Это основной быстрый проход, который формирует stable roster.")
+            "По умолчанию 1024. Больше — лучше обнаруживаются мелкие лица, но возрастает нагрузка.")
         row = self._spin_row(tab, row, "порог детектора:", self.group_det_thresh_var, 0.08, 0.60, 0.01,
             "По умолчанию 0.22. Меньше → чувствительнее, но больше ложных лиц.")
         row = self._spin_row(tab, row, "мин. площадь лица, %:", self.group_min_face_pct_var, 0.005, 1.0, 0.005,
-            "По умолчанию 0.035%. Отсекает слишком слабые/фоновые детекции при формировании stable roster.")
+            "По умолчанию 0.035%. Исключает слишком мелкие лица при определении состава группы.")
         row = self._section(tab, row, "Взгляд в камеру — финальная проверка")
         ttk.Label(
             tab,
-            text="Проверка взгляда включается на основном экране. Здесь задаются только параметры финального прохода по короткому списку лучших дублей.",
+            text="Параметры финальной проверки взгляда среди лучших дублей. Проверка включается в параметрах задания.",
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 6)); row += 1
         for label, var, lo, hi, inc, help_text in [
             ("Взгляд — сколько лучших дублей проверять:", self.group_camera_attention_shortlist_var, 2, 8, 1, "По умолчанию 5. Больше → выше шанс найти удачный взгляд, но почти линейно растёт время финальной проверки."),
             ("Взгляд — preview, длинная сторона:", self.group_camera_attention_preview_var, 2400, 7000, 128, "По умолчанию 4800. Это применяется только к короткому списку лучших кадров, а не ко всей съёмке."),
             ("Взгляд — размер детектора, px:", self.group_camera_attention_det_size_var, 640, 2048, 32, "По умолчанию 1280. Кратно 32. Этот детектор используется только для короткого списка финальной проверки взгляда."),
-            ("Взгляд — мин. ширина глаза, px:", self.group_camera_attention_min_eye_px_var, 8.0, 40.0, 1.0, "По умолчанию 14 px. Меньше → больше детей получают оценку взгляда, но растёт риск ошибки. Если глаз меньше порога, состояние считается unknown."),
+            ("Взгляд — мин. ширина глаза, px:", self.group_camera_attention_min_eye_px_var, 8.0, 40.0, 1.0, "По умолчанию 14 px. Меньше → больше детей получают оценку взгляда, но растёт риск ошибки. Для глаз меньше порога взгляд считается неопределённым."),
         ]:
             r = row
             row = self._spin_row(tab, row, label, var, lo, hi, inc, help_text)
@@ -848,14 +1036,14 @@ class MainWindow(tk.Tk):
     def _build_runtime_advanced(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
-        ttk.Label(tab, text="Общие настройки модели оценки лиц, производительности и InsightFace/CUDA. Они применяются и к портретам, и к группам.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
+        ttk.Label(tab, text="Настройки модели оценки лиц, производительности и InsightFace/CUDA.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
 
         row = self._section(tab, row, "Модель оценки лиц")
         available_models = _available_preference_model_labels(self.personal_preference_available)
         row = self._combo_row(
             tab, row, "Использовать модель:", self.portrait_preference_model_var,
             available_models,
-            "Общая настройка для портретов и групп. Публичная FBP — стандартная модель. Моя модель — personal_preference.onnx из models/personal_preference. Публичная FBP + моя модель — обе оценки имеют равный вес.",
+            "Публичная FBP — стандартная модель. Моя модель — personal_preference.onnx из models/personal_preference. Публичная FBP + моя модель — обе оценки имеют равный вес.",
         )
         model_status = (
             "Личная модель найдена: personal_preference.onnx. Доступны все три режима."
@@ -870,8 +1058,10 @@ class MainWindow(tk.Tk):
         row = self._spin_row(tab, row, "Параллельные задачи EXIF и preview:", self.cpu_workers_var, 1, 8, 1,
             "Рекомендуется: 2. Это число используется для selective EXIF-чтения и предзагрузки изображений. Финальная XMP-запись выполняется отдельно и последовательно внутри каждого логического ресурса RAW+JPEG. На SSD можно попробовать 3–4; для HDD слишком большое значение может не ускорить работу.")
         row = self._section(tab, row, "Экспериментальное ускорение GPU")
+        r = row
         row = self._check_row(tab, row, "Параллельный InsightFace-анализ:", self.parallel_face_analysis_var,
             "По умолчанию выключено. Создаёт несколько независимых InsightFace/ONNX Runtime сессий и анализирует разные кадры одновременно. Это увеличивает расход VRAM. Для 32 ГБ VRAM разумно начать с 2 сессий.")
+        self._gpu_control_widgets.extend(self._grid_row_widgets(tab, r))
         r = row
         row = self._spin_row(tab, row, "Параллельных GPU-сеансов InsightFace:", self.parallel_face_workers_var, 2, 4, 1,
             "Действует только при включённом параллельном анализе. Начните с 2. 3–4 могут дать прирост только если одна сессия не загружает GPU полностью; расход VRAM растёт примерно вместе с числом сессий.")
@@ -879,10 +1069,12 @@ class MainWindow(tk.Tk):
         ttk.Label(tab, text="Результаты параллельного анализа собираются обратно в исходном порядке кадров. Если дополнительная CUDA-сессия не создастся, программа продолжит с меньшим числом сессий.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 10)); row += 1
 
         row = self._section(tab, row, "Защита видеопамяти")
+        r = row
         row = self._check_row(
             tab, row, "Безопасное управление VRAM:", self.gpu_memory_safe_mode_var,
             "Рекомендуется: включено. Ограничивает рост CUDA memory arena, задаёт лимит на одну ORT-сессию, а для финальной Group-проверки взгляда использует отдельный лимит числа GPU-сессий."
         )
+        self._gpu_control_widgets.extend(self._grid_row_widgets(tab, r))
         r = row
         row = self._spin_row(
             tab, row, "Бюджет CUDA arena на 1 InsightFace-worker, ГБ:", self.gpu_session_mem_limit_gb_var, 3.0, 16.0, 0.5,
@@ -892,7 +1084,7 @@ class MainWindow(tk.Tk):
         r = row
         row = self._spin_row(
             tab, row, "Макс. GPU-сессий для Group-проверки взгляда:", self.group_secondary_face_workers_var, 1, 4, 1,
-            "Рекомендуется: 2. Основной проход по сотням файлов по-прежнему может использовать выбранные выше 4 сессии. Но финальный взгляд обычно проверяет только 3 кадра группы, поэтому 4 постоянно загруженные модели расходуют VRAM почти без пользы."
+            "Рекомендуется: 2. Ограничивает число GPU-сессий только при финальной проверке взгляда. Меньшее число сессий снижает расход видеопамяти; основной анализ использует отдельную настройку параллельных сеансов."
         )
         secondary_widgets = self._grid_row_widgets(tab, r)
         self._gpu_memory_safe_option_widgets.extend(secondary_widgets)
@@ -905,16 +1097,24 @@ class MainWindow(tk.Tk):
         self._gpu_memory_safe_option_widgets.extend(self._grid_row_widgets(tab, r))
         ttk.Label(
             tab,
-            text="При выбранных 4 параллельных сессиях safe mode не отнимает ускорение у основного прохода: ограничение до 1–2 сессий применяется только к финальному Group gaze-этапу.",
+            text="Лимит числа сессий для проверки взгляда не изменяет число параллельных сеансов основного анализа. Ограничение памяти одной сессии действует отдельно.",
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 10)); row += 1
 
+        r = row
         row = self._combo_row(tab, row, "Устройство InsightFace:", self.provider_var, ("auto", "cuda", "cpu"),
-            "Рекомендуется: auto. Использует NVIDIA CUDA, если CUDAExecutionProvider доступен.")
+            "auto — CUDA при наличии совместимой NVIDIA и GPU-версии ONNX Runtime, иначе CPU. cpu — только процессор. cuda — использовать NVIDIA.")
+        self._provider_combo = next(w for w in self._grid_row_widgets(tab, r) if isinstance(w, ttk.Combobox))
+        r = row
         row = self._combo_row(tab, row, "Алгоритм cuDNN Conv:", self.cuda_algo_var, ("HEURISTIC", "EXHAUSTIVE", "DEFAULT"),
             "Рекомендуется: HEURISTIC для RTX 50xx.")
+        self._gpu_control_widgets.extend(self._grid_row_widgets(tab, r))
+        r = row
         row = self._check_row(tab, row, "Автопереход CUDA → CPU при ошибке:", self.cuda_fallback_var,
             "Рекомендуется: включено как защита от потери кадров.")
+        self._gpu_control_widgets.extend(self._grid_row_widgets(tab, r))
+        self._gpu_status_var = tk.StringVar(value="Определение доступности CUDA…")
+        ttk.Label(tab, textvariable=self._gpu_status_var, wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     def _section(self, parent, row: int, title: str) -> int:
         ttk.Label(parent, text=title, font=("TkDefaultFont", 10, "bold")).grid(row=row, column=0, columnspan=3, sticky="w", pady=(10 if row else 0, 3))
@@ -998,6 +1198,23 @@ class MainWindow(tk.Tk):
             return "public"
         return code
 
+    def _update_label_widgets(self):
+        scheme = self.scheme_var.get().strip().lower()
+        custom = scheme == "custom"
+        config = {"xmp": { **self.base_config["xmp"], "scheme": scheme}}
+        for role, widgets, custom_var, resolver in (
+            ("red", self._custom_red_widgets, self.custom_red_var, red_label_value),
+            ("yellow", self._custom_yellow_widgets, self.custom_yellow_var, yellow_label_value),
+            ("reject", self._custom_reject_widgets, self.reject_label_var, reject_label_value),
+        ):
+            display_var = custom_var if custom else self._preset_label_vars[role]
+            if not custom:
+                display_var.set(resolver(config))
+            for widget in widgets:
+                if isinstance(widget, ttk.Entry):
+                    widget.configure(textvariable=display_var)
+            self._set_widgets_enabled(widgets, custom)
+
     def _apply_context_states(self):
         if not hasattr(self, "pages"):
             return
@@ -1012,14 +1229,21 @@ class MainWindow(tk.Tk):
         self._set_widgets_enabled(self._camera_attention_option_widgets, camera_enabled)
         self._set_widgets_enabled(self._camera_attention_detector_widgets, camera_enabled)
         self._set_widgets_enabled(self._yellow_option_widgets, bool(self.group_find_candidates_var.get()))
-        self._set_widgets_enabled(self._custom_red_widgets, self.scheme_var.get().strip().lower() == "custom")
-        self._set_widgets_enabled(
-            self._custom_yellow_widgets,
-            self.scheme_var.get().strip().lower() == "custom",
-        )
-        parallel_enabled = bool(self.parallel_face_analysis_var.get())
+        self._update_label_widgets()
+        if hasattr(self, "_provider_combo"):
+            self._provider_combo.configure(values=("auto", "cuda", "cpu") if self._cuda_candidate is not False else ("auto", "cpu"))
+            if self._cuda_candidate is False and self.provider_var.get() == "cuda":
+                self.provider_var.set("auto")
+            self._gpu_status_var.set(
+                "CUDA доступна для проверки при запуске анализа." if self._cuda_candidate and self.provider_var.get() != "cpu"
+                else "Выбран CPU. Настройки GPU не используются." if self.provider_var.get() == "cpu"
+                else "CUDA недоступна: используется CPU." if self._cuda_candidate is False
+                else "Определение доступности CUDA…")
+        gpu_enabled = self._gpu_controls_active()
+        self._set_widgets_enabled(self._gpu_control_widgets, gpu_enabled)
+        parallel_enabled = gpu_enabled and bool(self.parallel_face_analysis_var.get())
         self._set_widgets_enabled(self._parallel_face_option_widgets, parallel_enabled)
-        safe_vram = bool(self.gpu_memory_safe_mode_var.get())
+        safe_vram = gpu_enabled and bool(self.gpu_memory_safe_mode_var.get())
         self._set_widgets_enabled(self._gpu_memory_safe_option_widgets, safe_vram)
         self._set_widgets_enabled(self._gpu_secondary_worker_widgets, safe_vram and parallel_enabled)
 
@@ -1102,8 +1326,8 @@ class MainWindow(tk.Tk):
             "Сбалансированный": "Рекомендуемые базовые параметры для обычных серий 3–20 кадров. Метод DBSCAN/sequential выбирается отдельно.",
             "Меньше повторов": "Чуть активнее объединяет соседние фрагменты/серии одного ребёнка. DBSCAN-специфичные части профиля при sequential автоматически не участвуют.",
             "Строже к случайным кадрам": "Усиливает DBSCAN-проверку подтверждений. При sequential DBSCAN-специфичные значения видны, но заблокированы и не влияют на результат.",
-            "Чувствительнее к сложным лицам": "Снижает пороги детектора и увеличивает detector input; эти общие параметры полезны и DBSCAN, и sequential.",
-            SERIES_CUSTOM: "Изменены базовые параметры серии. Метод DBSCAN/sequential является отдельной настройкой и не определяет имя профиля.",
+            "Чувствительнее к сложным лицам": "Повышает чувствительность детектора и увеличивает размер входного изображения для обнаружения сложных лиц.",
+            SERIES_CUSTOM: "Параметры серии заданы вручную. Метод разделения выбирается отдельно.",
         }
         self.series_profile_desc_var.set(series_text.get(self.series_profile_var.get(), ""))
 
@@ -1143,12 +1367,17 @@ class MainWindow(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _gpu_controls_active(self) -> bool:
+        return self._cuda_candidate is not False and self.provider_var.get() != "cpu"
+
     def _validate_settings(self) -> bool:
         if not self.choose_var.get() and not self.reject_var.get():
             messagebox.showwarning("Photo Select AI", "Выберите хотя бы одно действие.")
             return False
-        inactive_vars = set()
-        if not self.gpu_memory_safe_mode_var.get():
+        inactive_vars = {id(self.reject_option_vars[key]) for key in self._reject_inactive_keys()}
+        if not self._gpu_controls_active() or not self.parallel_face_analysis_var.get():
+            inactive_vars.add(id(self.parallel_face_workers_var))
+        if not self._gpu_controls_active() or not self.gpu_memory_safe_mode_var.get():
             inactive_vars.update(id(v) for v in (
                 self.gpu_session_mem_limit_gb_var, self.group_secondary_face_workers_var,
                 self.group_gpu_recycle_every_var,
@@ -1255,6 +1484,17 @@ class MainWindow(tk.Tk):
                     return False
         return True
 
+    def _gpu_number(self, key, var, convert):
+        # Disabled controls may contain a partially edited value. Keep the UI
+        # state, but never let such a value prevent a CPU job from starting.
+        try:
+            return convert(var.get())
+        except (tk.TclError, ValueError, TypeError):
+            return convert(self.base_config["runtime"][key])
+
+    def _label_policy_code(self) -> str:
+        return next(key for key, label in LABEL_POLICIES.items() if label == self.label_policy_var.get())
+
     def _current_config(self) -> dict:
         # The group head-turn limit is independently configurable.
         group_rules = {
@@ -1297,7 +1537,7 @@ class MainWindow(tk.Tk):
                     "portrait_boundary_guard_min_identity_margin": float(self.portrait_boundary_guard_margin_var.get()),
                 },
                 "analysis": {
-                    "insightface_provider": self.provider_var.get(),
+                    "insightface_provider": self.provider_var.get() if self._gpu_controls_active() else "cpu",
                     "insightface_cuda_conv_algo": self.cuda_algo_var.get(),
                     "insightface_cuda_fallback_cpu": bool(self.cuda_fallback_var.get()),
                     "insightface_det_thresh": float(self.det_thresh_var.get()),
@@ -1332,10 +1572,11 @@ class MainWindow(tk.Tk):
                     "group_long_edge": int(self.group_preview_var.get()),
                 },
                 "group": group_rules,
-                "rejects": REJECT_SHARPNESS_PRESETS[self.reject_sharpness_preset_var.get()],
+                "rejects": self._reject_config(),
                 "xmp": {
                     "reject_label": self.reject_label_var.get().strip(),
                     "scheme": self.scheme_var.get(),
+                    "existing_label_policy": self._label_policy_code(),
                     "custom_red": self.custom_red_var.get().strip() or "Select",
                     "custom_yellow": self.custom_yellow_var.get().strip() or "Second",
                 },
@@ -1343,12 +1584,12 @@ class MainWindow(tk.Tk):
                     "mode": self.mode_var.get(),
                     "choose_best": self.choose_var.get(), "mark_rejects": self.reject_var.get(),
                     "cpu_workers": int(self.cpu_workers_var.get()),
-                    "parallel_face_analysis": bool(self.parallel_face_analysis_var.get()),
-                    "parallel_face_workers": int(self.parallel_face_workers_var.get()),
-                    "gpu_memory_safe_mode": bool(self.gpu_memory_safe_mode_var.get()),
-                    "gpu_session_mem_limit_gb": float(self.gpu_session_mem_limit_gb_var.get()),
-                    "group_secondary_face_workers": int(self.group_secondary_face_workers_var.get()),
-                    "group_gpu_recycle_every": int(self.group_gpu_recycle_every_var.get()),
+                    "parallel_face_analysis": self._gpu_controls_active() and bool(self.parallel_face_analysis_var.get()),
+                    "parallel_face_workers": self._gpu_number("parallel_face_workers", self.parallel_face_workers_var, int),
+                    "gpu_memory_safe_mode": self._gpu_controls_active() and bool(self.gpu_memory_safe_mode_var.get()),
+                    "gpu_session_mem_limit_gb": self._gpu_number("gpu_session_mem_limit_gb", self.gpu_session_mem_limit_gb_var, float),
+                    "group_secondary_face_workers": self._gpu_number("group_secondary_face_workers", self.group_secondary_face_workers_var, int),
+                    "group_gpu_recycle_every": self._gpu_number("group_gpu_recycle_every", self.group_gpu_recycle_every_var, int),
                 },
             },
         )
@@ -1388,6 +1629,8 @@ class MainWindow(tk.Tk):
                 f"Проверка пропущенных границ: {'вкл' if self.portrait_boundary_guard_var.get() else 'выкл'}\n"
                 f"Профиль параметров серий: {self.series_profile_var.get()}\n"
             )
+        cfg = self._current_config()
+        perf = cfg["runtime"]
         self._append(
             f"\n=== Новый {mode_name} анализ ===\n"
             f"Папка: {folder}\n"
@@ -1395,10 +1638,9 @@ class MainWindow(tk.Tk):
             f"Режим: {self.mode_var.get()}\n"
             f"{profile_text}"
             f"Предзагрузка: {self.cpu_workers_var.get()} поток(а); "
-            f"параллельный InsightFace: {'вкл (' + str(self.parallel_face_workers_var.get()) + ')' if self.parallel_face_analysis_var.get() else 'выкл'}\n"
-            f"Защита VRAM: {'вкл — ' + format(self.gpu_session_mem_limit_gb_var.get(), 'g') + ' ГБ/сессию, secondary ≤' + str(self.group_secondary_face_workers_var.get()) if self.gpu_memory_safe_mode_var.get() else 'выкл'}\n"
+            f"параллельный InsightFace: {'вкл (' + str(perf['parallel_face_workers']) + ')' if perf['parallel_face_analysis'] else 'выкл'}\n"
+            f"Защита VRAM: {'вкл — ' + format(perf['gpu_session_mem_limit_gb'], 'g') + ' ГБ/сессию, secondary ≤' + str(perf['group_secondary_face_workers']) if perf['gpu_memory_safe_mode'] else 'выкл'}\n"
         )
-        cfg = self._current_config()
         self._save_current_ui_state()
         self.worker = threading.Thread(target=self._worker, args=(folder, cfg), daemon=True)
         self.worker.start()
@@ -1445,7 +1687,10 @@ class MainWindow(tk.Tk):
                 elif kind == "message":
                     self._append(str(payload) + "\n")
                 elif kind == "hardware":
-                    self.hardware_var.set(str(payload))
+                    summary, candidate = payload
+                    self.hardware_var.set(summary)
+                    self._cuda_candidate = candidate
+                    self._apply_context_states()
                 elif kind == "folder_validation":
                     token, count = payload
                     if token == self._folder_check_token:
@@ -1481,6 +1726,8 @@ class MainWindow(tk.Tk):
                             self.status_var.set(f"Готово: выбрано {stats.portrait_selected} портретов")
                     if self.reject_var.get():
                         self.status_var.set(self.status_var.get() + f" | Брак: {stats.rejects_marked}")
+                    if stats.labels_preserved_selected:
+                        self.status_var.set(self.status_var.get() + f" | Метки сохранены: {stats.labels_preserved_selected}")
                 elif kind == "cancelled":
                     self.worker = None
                     self._set_running_state(False)
@@ -1536,8 +1783,7 @@ class MainWindow(tk.Tk):
         try:
             self.choose_var.set(c["runtime"].get("choose_best", True))
             self.reject_var.set(c["runtime"].get("mark_rejects", False))
-            self.reject_sharpness_preset_var.set("Только явный смаз")
-            self.reject_label_var.set(c["xmp"].get("reject_label", "Review"))
+            self._reset_reject_settings(save=False)
             self.mode_var.set(str(c.get("runtime", {}).get("mode", "portrait")))
             self.provider_var.set(str(c["analysis"].get("insightface_provider", "auto")))
             self.cuda_algo_var.set(str(c["analysis"].get("insightface_cuda_conv_algo", "HEURISTIC")))
@@ -1557,8 +1803,10 @@ class MainWindow(tk.Tk):
             self.det_thresh_var.set(float(c["analysis"].get("insightface_det_thresh", 0.25))); self.det_size_portrait_var.set(int(c["analysis"].get("insightface_det_size_portrait", 640))); self.face_min_pct_var.set(float(c["analysis"].get("face_min_fraction", 0.0005)) * 100.0)
             self.group_preview_var.set(int(c["preview"].get("group_long_edge", 3200)))
             self.scheme_var.set(c["xmp"]["scheme"])
+            self.label_policy_var.set(LABEL_POLICIES[existing_label_policy(c)])
             self.custom_red_var.set(c["xmp"]["custom_red"])
             self.custom_yellow_var.set(c["xmp"].get("custom_yellow", "Second"))
+            self.reject_label_var.set(c["xmp"].get("reject_label", "Review"))
             self.group_head_turn_var.set(float(c.get("group", {}).get("max_head_turn_deg", 40.0)))
             self.group_min_people_var.set(int(c.get("group", {}).get("min_people", 4)))
             self.group_det_size_var.set(int(c.get("analysis", {}).get("insightface_det_size_group", 1024)))
@@ -1587,7 +1835,7 @@ class MainWindow(tk.Tk):
     def _detect_hardware(self):
         hw = detect_hardware()
         providers = ", ".join(hw.onnx_providers) if hw.onnx_providers else "ORT unavailable"
-        self.events.put(("hardware", f"{hw.summary} | ONNX: {providers}"))
+        self.events.put(("hardware", (f"{hw.summary} | ONNX: {providers}", hw.cuda_candidate)))
 
     def _save_current_ui_state(self):
         fields = {
@@ -1602,6 +1850,7 @@ class MainWindow(tk.Tk):
             "preview": self.preview_var,
             "group_preview": self.group_preview_var,
             "scheme": self.scheme_var,
+            "existing_label_policy": self._label_policy_code(),
             "custom_red": self.custom_red_var,
             "custom_yellow": self.custom_yellow_var,
             "group_min_people": self.group_min_people_var,
@@ -1668,6 +1917,7 @@ class MainWindow(tk.Tk):
             "eye_threshold": self.eye_threshold_var,
             "portrait_preference_model": self._portrait_preference_model_code(),
         }
+        fields.update({f"reject_option_{key}": var for key, var in self.reject_option_vars.items()})
         state = {}
         for key, field in fields.items():
             try:
@@ -1769,7 +2019,8 @@ def _stats_text(stats) -> str:
             f"Слишком коротких серий пропущено: {stats.skipped_short_series}\n"
             f"Кадров без обнаруженного лица: {stats.frames_without_faces}\n\n"
             "--- Метки ---\n"
-            f"Ресурсов со старыми RED/YELLOW очищено: {stats.labels_cleared_before_run}\n"
+            f"Ресурсов с удалёнными метками: {stats.labels_cleared_before_run}\n"
+            f"Выбранных ресурсов с сохранённой меткой: {stats.labels_preserved_selected}\n"
             f"Меток записано: {stats.xmp_written}\n"
             f"  Встроено в исходные файлы: {stats.embedded_xmp_written}\n"
             f"    из них JPG/JPEG: {stats.jpeg_embedded_written}\n"
@@ -1801,7 +2052,8 @@ def _stats_text(stats) -> str:
         f"Слишком коротких серий пропущено: {stats.skipped_short_series}\n"
         f"Кадров без обнаруженного лица: {stats.frames_without_faces}\n\n"
         "--- Метки ---\n"
-        f"Ресурсов со старыми RED/YELLOW очищено: {stats.labels_cleared_before_run}\n"
+        f"Ресурсов с удалёнными метками: {stats.labels_cleared_before_run}\n"
+        f"Выбранных ресурсов с сохранённой меткой: {stats.labels_preserved_selected}\n"
         f"Меток записано: {stats.xmp_written}\n"
         f"  Встроено в исходные файлы: {stats.embedded_xmp_written}\n"
         f"    из них JPG/JPEG: {stats.jpeg_embedded_written}\n"

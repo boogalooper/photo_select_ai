@@ -60,10 +60,10 @@ removes, or re-identifies a face.
 
 ## CUDA execution
 
-Provider order in `auto` mode is CUDA then CPU. For CUDA convolutions the build
+`auto` selects CUDA when the NVIDIA driver reports a GPU and ONNX Runtime provides CUDA; otherwise it selects CPU. Explicit CPU mode skips CUDA DLL preparation. For CUDA convolutions the build
 uses `cudnn_conv_algo_search=HEURISTIC` by default. EXHAUSTIVE previously
 triggered cuDNN execution-plan failures on the tested RTX 5090, while DEFAULT
-maps to cuDNN frontend fallback heuristics in current ORT and may be very slow. A detector smoke test is executed during analyzer startup.
+maps to cuDNN frontend fallback heuristics in current ORT and may be very slow. When automatic recovery is enabled, all three InsightFace models are exercised during analyzer startup. Every requested CUDA model session must report CUDA as its first provider.
 If ONNX Runtime reports a CUDA/cuDNN execution failure, the InsightFace
 application is rebuilt with `CPUExecutionProvider` and the same operation/frame
 is retried. The goal is correctness first: a GPU failure must not silently turn
@@ -152,7 +152,7 @@ RAW preview loading reports whether the successful source was `rawpy_preview`, `
 
 The pip-installed NVIDIA CUDA 12 components live in separate `site-packages/nvidia/*/bin` directories. On Windows, Photo Select AI adds all of these directories to the process DLL search path and `%PATH%` before creating ONNX Runtime sessions, then explicitly preloads NVRTC/nvJitLink/cuBLAS runtime libraries. This is required because cuDNN can load those sublibraries lazily while building/executing convolution graphs.
 
-GPU ORT sessions are CUDA-only at session level. If a genuine CUDA runtime failure still occurs and application-level fallback is enabled, the whole InsightFace application is rebuilt once on CPU instead of allowing every InsightFace model session to independently print CUDA→CPU fallback errors.
+GPU ORT sessions request CUDA first; CPU operators may still be assigned by ORT as needed. Silent whole-session fallback is disabled after verifying the active provider. If a genuine CUDA runtime failure still occurs and application-level fallback is enabled, the whole InsightFace application is rebuilt once on CPU instead of allowing every InsightFace model session to independently print CUDA→CPU fallback errors.
 
 ## Group camera-attention pass
 
@@ -163,7 +163,7 @@ This remains a conservative geometric/image heuristic rather than a semantic gaz
 
 ## Optional parallel InsightFace execution
 
-The default execution path remains conservative: one InsightFace application plus bounded CPU preview prefetch. When `runtime.parallel_face_analysis` is enabled, a stage may own 2–4 independent InsightFace applications. A worker borrows exactly one analyzer for one frame, so no `FaceAnalysis`/ORT session object is called concurrently from multiple threads. Completed assessments are written back to their original frame indices before any grouping or scoring logic runs.
+The default execution path remains conservative: one InsightFace application plus bounded CPU preview prefetch. When CUDA is active and `runtime.parallel_face_analysis` is enabled, a stage may own 2–4 independent InsightFace applications. CPU mode uses one analyzer regardless of saved GPU settings. Additional analyzers that fall back during initialization are discarded. A worker borrows exactly one analyzer for one frame, so no `FaceAnalysis`/ORT session object is called concurrently from multiple threads. Completed assessments are written back to their original frame indices before any grouping or scoring logic runs.
 
 Primary analyzers are closed before the dedicated Group camera-attention stage is created. There is no separate face-rescue analyzer pool. Thus parallelism multiplies VRAM only inside the current stage rather than keeping primary and gaze pools resident together. If creation of an additional analyzer fails, the gaze stage continues with the successfully created pool instead of aborting the shoot.
 
@@ -189,3 +189,11 @@ The portrait-preference backends are optional at runtime. `install.bat` still do
 The FBP download is pinned to upstream commit `e93ff99a3a3bf27694d6fa0b6d66dae5cb651d0c` rather than a moving branch. Installation records SHA-256 values in the model manifest after CPU inference validation. Dependency validation also checks the Microsoft Visual C++ runtime on Windows and executes `pip check`. UI state has an explicit schema version/migration policy so very old algorithm thresholds do not silently override current defaults.
 
 The deferred XMP commit remains intentionally non-transactional, but any clear/write failure now raises a commit error after the complete plan has been attempted. The pipeline never emits the final `Готово` state in that case, the CLI exits non-zero, and the GUI reports an error that metadata may have been partially changed.
+
+## Independent rejection rules (0.8.1)
+
+`rejects.py` applies frame-level reasons before selection only when `runtime.mark_rejects` is enabled. Defaults retain 0.8 behavior and its three sharpness presets. Disabling a criterion does not alter suitability ranking or other criteria. The group limit uses the original denominator (all detected faces, including low-confidence ones; only sufficiently reliable faces contribute defects). A rejected frame cannot be RED, but existing YELLOW donor rules remain intact.
+
+The optional size check measures Laplacian sharpness after downsampling a face crop to a 96px short side, never upsampling. It can only veto an absolute blur rejection when the normalized score is sufficient; the legacy score and eye measurement are unchanged. Relative blur is independent additional evidence within the same hard block, +/-4 frames, at least two unique mutual embedding matches (cosine >= .72, margin >= .04), comparable face dimensions (.8–1.25), reliable open eyes and pose within 15 degrees. Both raw face and eye scores must drop below the configured fraction of the peer medians; peers must pass the absolute sharpness minima.
+
+Exposure heuristics use the central elliptical ROI of the preview face crop (minimum short side 48px), mean grayscale luminance and fractions at >=250 or <=20 (8-bit). They are not RAW exposure measurements. New measurements are cached independently of reject thresholds; cache measurement schema 3 triggers one initial rebuild. No model or ranking score is changed. New optional criteria default off; their thresholds are provisional and require validation on real shoots.

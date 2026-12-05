@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import os
 import platform
-import subprocess
 from dataclasses import dataclass
 
 import psutil
+from app.utils.nvidia import query_nvidia
 
 
 @dataclass(slots=True)
@@ -17,34 +17,21 @@ class HardwareInfo:
     onnx_providers: list[str]
 
     @property
+    def cuda_candidate(self) -> bool:
+        return bool(self.gpu and "CUDAExecutionProvider" in self.onnx_providers)
+
+    @property
     def summary(self) -> str:
         gpu = self.gpu or "GPU not detected"
         return f"CPU {self.logical_cpus} threads | RAM {self.ram_gb:.1f} GB | {gpu}"
 
 
 def detect_hardware() -> HardwareInfo:
-    gpu = None
-    try:
-        output = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=3,
-        ).strip()
-        if output:
-            gpu = output.splitlines()[0].strip()
-    except Exception:
-        pass
+    gpu = query_nvidia()
 
     providers: list[str] = []
     try:
         import onnxruntime as ort
-        if hasattr(ort, "preload_dlls"):
-            try:
-                ort.preload_dlls(directory="")
-            except Exception:
-                pass
         providers = list(ort.get_available_providers())
     except Exception:
         pass

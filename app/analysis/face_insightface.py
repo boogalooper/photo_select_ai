@@ -11,7 +11,8 @@ import numpy as np
 
 from app.core.models import FaceAssessment, FrameAssessment, PhotoFile
 from app.utils.cuda_runtime import cuda_runtime_versions, prepare_windows_cuda_dlls
-from .quality import clamp01, sharpness_score, technical_quality
+from app.utils.nvidia import query_nvidia
+from .quality import clamp01, sharpness_score, technical_quality, reject_face_measurements
 from .portrait_preference import PortraitPreferenceScorer
 
 # InsightFace 2d106det layout used by the official model pack.
@@ -91,7 +92,13 @@ class InsightFaceAnalyzer:
         self.app = None
         self.providers = []
         try:
-            self._activate(self._requested_provider)
+            if (self._requested_provider == "cuda" and self._cpu_fallback_allowed
+                    and "CUDAExecutionProvider" not in self.available_providers):
+                self._cpu_fallback_used = True
+                self.message("CUDA недоступна. InsightFace будет запущен на CPU.")
+                self._activate("cpu")
+            else:
+                self._activate(self._requested_provider)
         except Exception as exc:
             # CUDA failures can happen while InsightFace creates/prepares ORT
             # sessions, before the first app.get(). Recover here as well.
@@ -104,6 +111,7 @@ class InsightFaceAnalyzer:
                 self._cpu_fallback_used = True
                 self.log.error("InsightFace CUDA initialization failed; switching to CPU: %s", exc)
                 self.message("CUDA/cuDNN не удалось инициализировать. InsightFace будет запущен на CPU.")
+                self._release_app()
                 self._activate("cpu")
             else:
                 raise
@@ -112,29 +120,31 @@ class InsightFaceAnalyzer:
 
     def _load_ort(self):
         try:
-            # cuDNN 9 can load NVRTC/cublasLt sublibraries lazily during the
-            # first convolution. NVIDIA's pip wheels keep those DLLs in
-            # separate site-packages\nvidia\*\bin directories, so expose them
-            # to Windows before ONNX Runtime creates any CUDA sessions.
-            dll_info = prepare_windows_cuda_dlls()
             import onnxruntime as ort
-            if hasattr(ort, "preload_dlls"):
-                # ORT 1.21+ preloads its known CUDA/cuDNN DLLs from NVIDIA
-                # site-packages. Our helper additionally exposes NVRTC and
-                # nvJitLink, which cuDNN may LoadLibrary() at graph execution.
-                ort.preload_dlls(directory="")
-            versions = cuda_runtime_versions()
-            if versions:
-                self.log.info("CUDA runtime packages: %s", ", ".join(f"{k}={v}" for k, v in versions.items()))
-            if dll_info.get("configured"):
-                self.log.info(
-                    "Windows NVIDIA DLL search configured: %d dirs; preloaded: %s",
-                    len(dll_info.get("directories", [])),
-                    ", ".join(dll_info.get("loaded", [])) or "none",
-                )
-            return ort
-        except Exception as exc:  # pragma: no cover - environment dependent
+        except Exception as exc:
             raise RuntimeError(f"ONNX Runtime is unavailable: {exc}") from exc
+        # Auto selects CPU if the installed GPU wheel has no detected NVIDIA
+        # device/driver (e.g. a GPU installation moved to another computer).
+        if (self._requested_provider == "auto" and
+                "CUDAExecutionProvider" in ort.get_available_providers() and not query_nvidia()):
+            self._requested_provider = "cpu"
+            self.message("NVIDIA с рабочим драйвером не обнаружена. Используется CPU.")
+        # A CPU job does not need to load CUDA/cuDNN, even in a GPU build.
+        if self._requested_provider != "cpu" and "CUDAExecutionProvider" in ort.get_available_providers():
+            try:
+                dll_info = prepare_windows_cuda_dlls()
+                if hasattr(ort, "preload_dlls"):
+                    ort.preload_dlls(directory="")
+                versions = cuda_runtime_versions()
+                if versions:
+                    self.log.info("CUDA runtime packages: %s", ", ".join(f"{k}={v}" for k, v in versions.items()))
+                if dll_info.get("configured"):
+                    self.log.info("Windows NVIDIA DLL search configured: %d dirs; preloaded: %s",
+                                  len(dll_info.get("directories", [])), ", ".join(dll_info.get("loaded", [])) or "none")
+            except Exception as exc:
+                # Session creation below verifies the real provider and handles fallback.
+                self.log.warning("CUDA DLL preload: %s", exc)
+        return ort
 
     def _activate(self, requested: str) -> None:
         try:
@@ -191,7 +201,16 @@ class InsightFaceAnalyzer:
             det_thresh=self.det_thresh,
             det_size=(self.det_size, self.det_size),
         )
+        # ORT may silently create a CPU session when CUDA initialization fails.
+        # Do not advertise CUDA or allow mixed GPU/CPU pools in that case.
         self.app = app
+        if gpu:
+            for task in ("detection", "recognition", "landmark_2d_106"):
+                model = app.models.get(task)
+                session = getattr(model, "session", None)
+                if session is None or session.get_providers()[:1] != ["CUDAExecutionProvider"]:
+                    raise RuntimeError(f"CUDA session unavailable for {task}")
+                session.disable_fallback()
         self.providers = providers
 
 
@@ -367,6 +386,7 @@ class InsightFaceAnalyzer:
             face_rgb = rgb[y1:y2, x1:x2]
             face_sharp = sharpness_score(face_rgb)
             tech = technical_quality(face_rgb)
+            normalized_sharp, exposure_mean, exposure_white, exposure_black = reject_face_measurements(face_rgb)
             det_score = float(getattr(detected_face, "det_score", 1.0) or 0.0)
             if preference is not None:
                 pref_score = float(preference.get("score", 0.50))
@@ -458,6 +478,10 @@ class InsightFaceAnalyzer:
                     head_yaw_deg=head_yaw,
                     head_pitch_deg=head_pitch,
                     head_pose_confidence=head_pose_conf,
+                    normalized_face_sharpness=normalized_sharp,
+                    exposure_mean=exposure_mean,
+                    exposure_white_fraction=exposure_white,
+                    exposure_black_fraction=exposure_black,
                 )
             )
 

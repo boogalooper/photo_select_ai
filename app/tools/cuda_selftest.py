@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
@@ -13,20 +12,7 @@ if str(_BOOT_ROOT) not in sys.path:
 
 from app.paths import ROOT
 from app.utils.cuda_runtime import cuda_runtime_versions, prepare_windows_cuda_dlls
-
-
-def _nvidia_info() -> str | None:
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
-            text=True,
-            stderr=subprocess.STDOUT,
-            timeout=15,
-        )
-        line = out.strip().splitlines()[0] if out.strip() else ""
-        return line or "NVIDIA GPU detected"
-    except Exception:
-        return None
+from app.utils.nvidia import query_nvidia
 
 
 def _run_model(ort, model: Path, shape: tuple[int, int, int, int]) -> None:
@@ -42,16 +28,21 @@ def _run_model(ort, model: Path, shape: tuple[int, int, int, int]) -> None:
         )
     ]
     session = ort.InferenceSession(str(model), providers=providers)
+    if session.get_providers()[:1] != ["CUDAExecutionProvider"]:
+        raise RuntimeError(f"CUDA session creation fell back to CPU: {model.name}")
+    session.disable_fallback()
     inp = session.get_inputs()[0]
     session.run(None, {inp.name: np.zeros(shape, dtype=np.float32)})
+    if session.get_providers()[:1] != ["CUDAExecutionProvider"]:
+        raise RuntimeError(f"CUDA inference fell back to CPU: {model.name}")
 
 
 def main() -> int:
     print("CUDA self-test for Photo Select AI")
-    gpu_info = _nvidia_info()
+    gpu_info = query_nvidia()
     if gpu_info is None:
         print("CUDA self-test SKIPPED: no NVIDIA GPU/driver detected by nvidia-smi.")
-        return 0
+        return 10
     print("GPU:", gpu_info)
     info = prepare_windows_cuda_dlls()
     print("NVIDIA DLL directories:", len(info.get("directories", [])))

@@ -28,6 +28,13 @@ _XMLNS_RE = re.compile(
 )
 
 
+def existing_label_policy(config: dict) -> str:
+    policy = config.get("xmp", {}).get("existing_label_policy", "update")
+    if policy not in ("update", "preserve"):
+        raise ValueError("Неизвестная политика существующих цветовых меток")
+    return policy
+
+
 def red_label_value(config: dict) -> str:
     x = config["xmp"]
     scheme = str(x.get("scheme", "bridge")).lower()
@@ -48,6 +55,16 @@ def yellow_label_value(config: dict) -> str:
     return str(x.get("bridge_yellow", "Second"))
 
 
+def reject_label_value(config: dict) -> str:
+    x = config["xmp"]
+    scheme = str(x.get("scheme", "bridge")).strip().lower()
+    if scheme == "lightroom":
+        return str(x.get("lightroom_reject", "Blue")).strip()
+    if scheme == "custom":
+        return str(x.get("reject_label", "Review")).strip()
+    return str(x.get("bridge_reject", "Review")).strip()
+
+
 class XmpWriter:
     """Change only xmp:Label while preserving all other metadata.
 
@@ -58,6 +75,7 @@ class XmpWriter:
 
     def __init__(self, config: dict):
         self.config = config
+        self.existing_label_policy = existing_label_policy(config)
         self.red = red_label_value(config)
         self.yellow = yellow_label_value(config)
         xmp = config["xmp"]
@@ -87,13 +105,20 @@ class XmpWriter:
             xmp.get("lightroom_yellow", "Yellow"),
         )
 
-        self.reject = str(xmp.get("reject_label", "Review")).strip()
+        self.reject = reject_label_value(config)
         if config.get("runtime", {}).get("mark_rejects") and (
                 not self.reject or self.reject in (*self._red_labels, *self._yellow_labels,
                                                     xmp.get("custom_red"), xmp.get("custom_yellow"))):
             raise ValueError("Для брака нужно отдельное непустое название метки")
 
     def has_other_label(self, photo):
+        return self._has_label(photo, exclude=self.reject)
+
+    def has_existing_label(self, photo: PhotoFile) -> bool:
+        """Detect any nonempty label, including the configured reject label."""
+        return self._has_label(photo)
+
+    def _has_label(self, photo: PhotoFile, exclude: str | None = None) -> bool:
         from xml.etree import ElementTree as ET
         path = photo.path
         packets = []
@@ -115,7 +140,7 @@ class XmpWriter:
             root = ET.fromstring(_decode_xml_bytes(packet)[0].strip("\x00 \r\n\t"))
             for node in root.iter():
                 label = node.attrib.get(tag) or (node.text if node.tag == tag else "")
-                if label and label.strip() and label != self.reject:
+                if label and label.strip() and label != exclude:
                     return True
         return False
 
