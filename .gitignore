@@ -1,2 +1,27 @@
+# Local Windows installer project
+/build_windows.bat
+/build_windows.ps1
+/PhotoSelectAI.iss
+/Сборка.txt
+/desktop.py
+
+# Nuitka and Inno Setup output
+/build/
+/release/
+/nuitka-crash-report.xml
+
+# Local runtime, model downloads and application state
+/runtime/*
+!/runtime/.gitkeep
+/models/insightface/
+/models/personal_preference/
+/models/portrait_preference/beauty_resnet.*
+/config/ui_state.json
+/logs/
+/temp/
+/tests
+
+# Python caches
 __pycache__/
 *.py[cod]
+.pytest_cache/

@@ -87,6 +87,38 @@ class XmpWriter:
             xmp.get("lightroom_yellow", "Yellow"),
         )
 
+        self.reject = str(xmp.get("reject_label", "Review")).strip()
+        if config.get("runtime", {}).get("mark_rejects") and (
+                not self.reject or self.reject in (*self._red_labels, *self._yellow_labels,
+                                                    xmp.get("custom_red"), xmp.get("custom_yellow"))):
+            raise ValueError("Для брака нужно отдельное непустое название метки")
+
+    def has_other_label(self, photo):
+        from xml.etree import ElementTree as ET
+        path = photo.path
+        packets = []
+        side = path.with_suffix(".xmp")
+        if side.exists():
+            packets.append(side.read_bytes())
+        ext = path.suffix.lower()
+        if ext in {".jpg", ".jpeg"}:
+            from PIL import Image
+            with Image.open(path) as img:
+                packets.extend(data[len(XMP_JPEG_HEADER):] for tag, data in img.applist
+                               if tag == "APP1" and data.startswith(XMP_JPEG_HEADER))
+        elif ext in _EMBEDDED_TIFF_XMP_EXTENSIONS or ext == ".psd":
+            region = _find_psd_xmp_region(path) if ext == ".psd" else _find_tiff_xmp_region(path)
+            if region:
+                packets.append(_read_region(path, *region))
+        tag = "{" + XMP_NS + "}Label"
+        for packet in packets:
+            root = ET.fromstring(_decode_xml_bytes(packet)[0].strip("\x00 \r\n\t"))
+            for node in root.iter():
+                label = node.attrib.get(tag) or (node.text if node.tag == tag else "")
+                if label and label.strip() and label != self.reject:
+                    return True
+        return False
+
     def clear_label(self, photo: PhotoFile, role: str) -> bool:
         """Remove the configured RED or YELLOW xmp:Label, regardless of provenance.
 
@@ -94,9 +126,9 @@ class XmpWriter:
         Both embedded XMP (where safely supported) and an existing sidecar are
         checked.  No XMP file is deleted and no unrelated metadata is changed.
         """
-        if role not in {"red", "yellow"}:
+        if role not in {"red", "yellow", "reject"}:
             raise ValueError(f"Unsupported selection role: {role}")
-        labels = self._red_labels if role == "red" else self._yellow_labels
+        labels = {"red": self._red_labels, "yellow": self._yellow_labels, "reject": (self.reject,)}[role]
         changed = False
         ext = photo.extension.lower()
 
@@ -178,9 +210,9 @@ class XmpWriter:
         return True
 
     def write(self, photo: PhotoFile, role: str) -> Path:
-        if role not in {"red", "yellow"}:
+        if role not in {"red", "yellow", "reject"}:
             raise ValueError(f"Unsupported selection role: {role}")
-        label = self.red if role == "red" else self.yellow
+        label = {"red": self.red, "yellow": self.yellow, "reject": self.reject}[role]
         ext = photo.extension.lower()
 
         if ext in {".jpg", ".jpeg"} and bool(self.config["xmp"].get("jpeg_embedded", True)):

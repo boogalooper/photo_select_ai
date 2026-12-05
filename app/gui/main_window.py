@@ -8,11 +8,20 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from app import __version__
+from app.analysis.rejects import SHARPNESS_DEFAULTS
+from app.paths import ROOT
 from app.core.config import UI_STATE_VERSION, load_ui_state, merged_config, save_ui_state
 from app.core.pipeline import AnalysisPipeline, CancelledError
 from app.core.scanner import count_supported_photos
 from app.gui.tooltip import ToolTip
 from app.utils.hardware import detect_hardware
+
+
+REJECT_SHARPNESS_PRESETS = {
+    "Только явный смаз": SHARPNESS_DEFAULTS,
+    "Стандартная": {"face_sharpness": 0.24, "eye_sharpness": 0.32, "preview_sharpness": 0.06},
+    "Строгая": {"face_sharpness": 0.30, "eye_sharpness": 0.38, "preview_sharpness": 0.075},
+}
 
 
 SERIES_PROFILES: dict[str, dict[str, object]] = {
@@ -137,7 +146,6 @@ class MainWindow(tk.Tk):
         self._folder_photo_count = 0
         self._numeric_specs: list[tuple[tk.Variable, str, float, float]] = []
         self._applying_profile = False
-        self._advanced_visible = bool(self.state_data.get("advanced_visible", False))
         # Widgets are grouped by applicability so the UI can visibly disable
         # settings that do not affect the current mode/algorithm.
         self._dbscan_only_widgets: list[tk.Widget] = []
@@ -162,6 +170,20 @@ class MainWindow(tk.Tk):
         self.mode_var = tk.StringVar(value=saved_mode if saved_mode in {"portrait", "group"} else "portrait")
         self.preview_var = tk.IntVar(value=int(saved("preview", config["preview"]["portrait_long_edge"])))
         self.group_preview_var = tk.IntVar(value=int(saved("group_preview", config["preview"].get("group_long_edge", 3200))))
+        self.choose_var = tk.BooleanVar(value=saved("choose_best", True))
+        self.reject_var = tk.BooleanVar(value=saved("mark_rejects", False))
+        reject_thresholds = SHARPNESS_DEFAULTS | config.get("rejects", {})
+        previous_preset = saved("reject_sharpness_preset", "")
+        if previous_preset not in REJECT_SHARPNESS_PRESETS:
+            previous_preset = min(
+                REJECT_SHARPNESS_PRESETS,
+                key=lambda name: sum(
+                    (saved(f"reject_{key}", reject_thresholds[key]) - threshold) ** 2
+                    for key, threshold in REJECT_SHARPNESS_PRESETS[name].items()
+                ),
+            )
+        self.reject_sharpness_preset_var = tk.StringVar(value=previous_preset)
+        self.reject_label_var = tk.StringVar(value=saved("reject_label", "Review"))
         self.scheme_var = tk.StringVar(value=saved("scheme", config["xmp"]["scheme"]))
         self.custom_red_var = tk.StringVar(value=saved("custom_red", config["xmp"]["custom_red"]))
         self.custom_yellow_var = tk.StringVar(value=saved("custom_yellow", config["xmp"].get("custom_yellow", "Second")))
@@ -269,7 +291,7 @@ class MainWindow(tk.Tk):
         self.repeat_pose_scale_change_var = tk.DoubleVar(value=float(saved("repeat_pose_scale_change", p.get("repeat_pose_min_scale_change", 0.32))))
         self.eye_threshold_var = tk.DoubleVar(value=float(saved("eye_threshold", config["analysis"]["eye_open_threshold"])))
         self.personal_preference_model_path = (
-            Path(__file__).resolve().parents[2]
+            ROOT
             / "models" / "personal_preference" / "personal_preference.onnx"
         )
         self.personal_preference_available = self.personal_preference_model_path.is_file()
@@ -283,7 +305,6 @@ class MainWindow(tk.Tk):
         self.portrait_preference_model_var = tk.StringVar(value=preference_model_label)
 
         self.series_profile_var = tk.StringVar(value=SERIES_CUSTOM)
-        self.advanced_var = tk.BooleanVar(value=self._advanced_visible)
         self.series_profile_desc_var = tk.StringVar()
 
         self.progress_var = tk.DoubleVar(value=0.0)
@@ -294,7 +315,6 @@ class MainWindow(tk.Tk):
         self._last_gui_progress = 0.0
 
         self._build()
-        self.mode_var.trace_add("write", lambda *_: self._apply_mode_ui())
         self.series_algorithm_var.trace_add("write", lambda *_: self._apply_context_states())
         self.portrait_boundary_guard_var.trace_add("write", lambda *_: self._apply_context_states())
         self.repeat_pose_mode_var.trace_add("write", lambda *_: self._apply_context_states())
@@ -303,7 +323,6 @@ class MainWindow(tk.Tk):
         self.scheme_var.trace_add("write", lambda *_: self._apply_context_states())
         self.parallel_face_analysis_var.trace_add("write", lambda *_: self._apply_context_states())
         self.gpu_memory_safe_mode_var.trace_add("write", lambda *_: self._apply_context_states())
-        self._apply_mode_ui()
         self._apply_context_states()
         self.series_profile_var.set(self._infer_series_profile())
         self._update_profile_descriptions()
@@ -315,103 +334,179 @@ class MainWindow(tk.Tk):
         threading.Thread(target=self._detect_hardware, daemon=True).start()
 
     def _build(self):
-        # The former permanent journal pane consumed roughly 40% of the
-        # horizontal space and clipped mode-specific controls such as YELLOW
-        # min/max. Runtime messages already go to the console and the durable
-        # log file, so give the full window width to the settings instead.
-        root = ttk.Frame(self, padding=(8, 6))
-        root.pack(fill="both", expand=True, padx=10, pady=10)
+        root = ttk.Frame(self)
+        root.pack(fill="both", expand=True)
         root.columnconfigure(1, weight=1)
-        root.rowconfigure(4, weight=1)
+        root.rowconfigure(0, weight=1)
 
-        title = ttk.Label(root, text="Photo Select AI — портреты и группы", font=("TkDefaultFont", 14, "bold"))
-        title.grid(row=0, column=0, columnspan=3, sticky="w")
+        # The shoot controls stay accessible while the user changes criteria.
+        palette = "#202a38"
+        rail = tk.Frame(root, bg=palette, padx=16, pady=18)
+        rail.grid(row=0, column=0, sticky="ns")
+        tk.Label(rail, text="Photo Select AI", bg=palette, fg="white",
+                 font=("Segoe UI", 15, "bold")).pack(anchor="w", pady=(0, 24))
 
-        ttk.Label(root, text="Папка:").grid(row=1, column=0, sticky="w", pady=(8, 2))
-        self.folder_entry = ttk.Entry(root, textvariable=self.folder_var)
-        self.folder_entry.grid(row=1, column=1, sticky="ew", padx=6, pady=(8, 2))
-        self.browse_btn = ttk.Button(root, text="Обзор...", command=self._browse)
-        self.browse_btn.grid(row=1, column=2, pady=(8, 2))
-        ToolTip(self.folder_entry, "Папка одной съёмки. Подкаталоги анализируются автоматически.")
-        ttk.Label(root, textvariable=self.folder_status_var).grid(row=2, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 4))
+        def heading(text):
+            tk.Label(rail, text=text, bg=palette, fg="#c1d0e2",
+                     font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(8, 6))
 
-        self.notebook = ttk.Notebook(root)
-        self.notebook.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=(4, 6))
+        heading("Тип съёмки")
+        for value, caption in (("portrait", "Портреты"), ("group", "Группы")):
+            tk.Radiobutton(rail, text=caption, variable=self.mode_var, value=value, command=lambda: self._show_page("Работа"),
+                           indicatoron=False, anchor="w", padx=12, pady=6,
+                           bg=palette, fg="white", selectcolor="#375b85",
+                           activebackground="#324359", activeforeground="white",
+                           relief="flat", overrelief="ridge", borderwidth=1,
+                           highlightbackground=palette, highlightcolor="#9fcaff",
+                           font=("Segoe UI", 10)).pack(fill="x", pady=2)
 
-        self.basic_tab = ttk.Frame(self.notebook, padding=9)
-        self.choice_tab = ttk.Frame(self.notebook, padding=9)
-        self.advanced_tab = ttk.Frame(self.notebook, padding=6)
-        self.notebook.add(self.basic_tab, text="Быстрый старт")
-        self.notebook.add(self.choice_tab, text="Портреты — критерии")
-        self.notebook.add(self.advanced_tab, text="Расширенные")
-        self._build_basic_tab()
-        self._build_choice_tab()
-        self._build_advanced_tab()
-        if not self._advanced_visible:
-            self.notebook.hide(self.advanced_tab)
+        heading("Действия")
+        for variable, caption in ((self.choose_var, "Выбирать лучшие дубли"),
+                                  (self.reject_var, "Помечать брак")):
+            tk.Checkbutton(rail, text=caption, variable=variable, anchor="w",
+                           bg=palette, fg="white", selectcolor="#31455c",
+                           activebackground=palette, activeforeground="white",
+                           highlightbackground=palette, highlightcolor="#9fcaff",
+                           font=("Segoe UI", 10)).pack(fill="x", pady=2)
 
-        ttk.Label(root, textvariable=self.hardware_var).grid(row=5, column=0, columnspan=3, sticky="w", pady=(0, 5))
+        panel = ttk.Frame(root, padding=8)
+        panel.grid(row=0, column=1, sticky="nsew")
+        panel.rowconfigure(0, weight=1)
+        panel.columnconfigure(0, weight=1)
+        self.pages = {}
+        self.current_page = tk.StringVar(value="Работа")
 
-        buttons = ttk.Frame(root)
-        buttons.grid(row=6, column=0, columnspan=3, sticky="ew")
-        self.start_btn = ttk.Button(buttons, text="НАЧАТЬ АНАЛИЗ", command=self._start, state="disabled")
-        self.start_btn.pack(side="left")
-        self.cancel_btn = ttk.Button(buttons, text="Отмена", command=self._cancel, state="disabled")
-        self.cancel_btn.pack(side="left", padx=6)
+        def navigation(title, page):
+            self.pages[title] = page
+            tk.Radiobutton(rail, text=title, variable=self.current_page, value=title,
+                           command=lambda: self._show_page(title), indicatoron=False,
+                           anchor="w", padx=12, pady=4, bg=palette, fg="white",
+                           selectcolor="#375b85", activebackground="#324359",
+                           activeforeground="white", relief="flat",
+                           highlightbackground=palette, highlightcolor="#9fcaff",
+                           font=("Segoe UI", 10)).pack(fill="x", pady=1)
 
-        progress_frame = ttk.Frame(root)
-        progress_frame.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(7, 2))
-        progress_frame.columnconfigure(0, weight=1)
-        ttk.Progressbar(progress_frame, variable=self.progress_var, maximum=100).grid(row=0, column=0, sticky="ew")
-        ttk.Label(progress_frame, textvariable=self.progress_text_var, width=7, anchor="e").grid(row=0, column=1, padx=(6, 0))
-        ttk.Label(root, textvariable=self.status_var).grid(row=8, column=0, columnspan=3, sticky="w")
+        work = ttk.Frame(panel, padding=(12, 8))
+        ttk.Separator(rail).pack(fill="x", pady=(12, 5))
+        self.pages["Работа"] = work
+        work.columnconfigure(0, weight=1)
+        work.rowconfigure(4, weight=1)
+        ttk.Label(work, text="Папка съёмки", font=("Segoe UI", 14, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.folder_entry = ttk.Entry(work, textvariable=self.folder_var)
+        self.folder_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8))
+        self.browse_btn = ttk.Button(work, text="Выбрать папку…", command=self._browse)
+        self.browse_btn.grid(row=1, column=1)
+        ToolTip(self.folder_entry, "Подкаталоги съёмки анализируются автоматически.")
+        ttk.Label(work, textvariable=self.folder_status_var).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(4, 10))
+        quick = ttk.LabelFrame(work, text="Параметры задания", padding=(8, 4))
+        quick.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        portrait = ttk.Frame(quick)
+        group = ttk.Frame(quick)
+        self._combo_row(portrait, 0, "Выбор дублей", self.repeat_pose_mode_var,
+                        tuple(PORTRAIT_REPEAT_MODES), "Способ выбора лучших кадров в портретных сериях.")
+        self._combo_row(portrait, 1, "Профиль серий", self.series_profile_var,
+                        tuple(SERIES_PROFILES) + (SERIES_CUSTOM,), "Параметры разделения съёмки на серии.",
+                        command=self._on_series_profile_selected)
+        ttk.Label(group, text="Минимум лиц").grid(row=0, column=0, sticky="w")
+        ttk.Spinbox(group, from_=2, to=80, width=4, textvariable=self.group_min_people_var).grid(row=0, column=1, padx=6)
+        ttk.Checkbutton(group, text="Резервные дубли", variable=self.group_find_candidates_var).grid(row=0, column=2)
+        for col, label, variable, minimum in ((3, "от", self.group_min_extra_var, 0),
+                                               (5, "до", self.group_max_extra_var, 0)):
+            caption = ttk.Label(group, text=label)
+            caption.grid(row=0, column=col)
+            count = ttk.Spinbox(group, from_=minimum, to=5, width=3, textvariable=variable)
+            count.grid(row=0, column=col + 1, padx=4)
+            self._yellow_option_widgets.extend((caption, count))
+        ttk.Checkbutton(group, text="Учитывать взгляд в камеру", variable=self.group_camera_attention_var).grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=3)
 
-    def _build_basic_tab(self):
-        tab = self.basic_tab
+        def show_job_options(*_):
+            for mode, frame in (("portrait", portrait), ("group", group)):
+                if self.mode_var.get() == mode:
+                    frame.grid(row=0, column=0, sticky="w")
+                else:
+                    frame.grid_remove()
+
+        self.mode_var.trace_add("write", show_job_options)
+        show_job_options()
+        history_frame = ttk.LabelFrame(work, text="Ход анализа", padding=5)
+        history_frame.grid(row=4, column=0, columnspan=2, sticky="nsew")
+        history_frame.columnconfigure(0, weight=1)
+        history_frame.rowconfigure(0, weight=1)
+        self.history = tk.Text(history_frame, wrap="word", height=5, width=30,
+                               font=("Segoe UI", 10), state="disabled", padx=8, pady=6)
+        scroll = ttk.Scrollbar(history_frame, command=self.history.yview)
+        self.history.configure(yscrollcommand=scroll.set)
+        self.history.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        heading("Настройки")
+        for title, sections in (
+            ("Анализ портретов", (("Отбор дублей", self._build_portrait_options),
+                                  ("Пригодность кадра", self._build_choice_tab),
+                                  ("Детектор лиц", self._build_portrait_detector_advanced))),
+            ("Анализ групп", (("Отбор и дубли", self._build_group_options),
+                              ("Лица и взгляд", self._build_group_advanced))),
+            ("Метод разделения серий", (("", self._build_series_method_settings),)),
+            ("Брак", (("", self._build_reject_settings),)),
+            ("Метки Adobe", (("", self._build_label_settings),)),
+            ("Общие / GPU", (("", self._build_runtime_advanced),)),
+        ):
+            page, content = self._scrollable_settings(panel)
+            navigation(title, page)
+            ttk.Label(content, text=title, font=("Segoe UI", 15, "bold")).pack(anchor="w", pady=(0, 8))
+            for caption, build in sections:
+                if caption:
+                    ttk.Label(content, text=caption, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(10, 4))
+                section = ttk.Frame(content)
+                section.pack(fill="x")
+                build(section)
+            if title == "Общие / GPU":
+                ttk.Button(content, text="Восстановить все рекомендуемые настройки",
+                           command=self._reset_defaults).pack(anchor="w", pady=10)
+        self._show_page("Работа")
+
+        footer = ttk.Frame(root, padding=(14, 8))
+        footer.grid(row=1, column=0, columnspan=2, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        ttk.Label(footer, textvariable=self.status_var, wraplength=640).grid(row=0, column=0, sticky="w")
+        self.cancel_btn = ttk.Button(footer, text="Отмена", command=self._cancel, state="disabled")
+        self.cancel_btn.grid(row=0, column=2, padx=6)
+        self.start_btn = ttk.Button(footer, text="Начать анализ", command=self._start, state="disabled", padding=(14, 6))
+        self.start_btn.grid(row=0, column=3)
+        ttk.Progressbar(footer, variable=self.progress_var, maximum=100).grid(
+            row=1, column=0, columnspan=3, sticky="ew", pady=(6, 3))
+        ttk.Label(footer, textvariable=self.progress_text_var, anchor="e").grid(row=1, column=3, sticky="e")
+        ttk.Label(footer, textvariable=self.hardware_var, wraplength=800).grid(row=2, column=0, columnspan=4, sticky="w")
+
+    def _build_portrait_options(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
 
-        intro = ttk.LabelFrame(tab, text="Быстрый старт", padding=6)
-        intro.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(0, 6))
-        ttk.Label(
-            intro,
-            text="Выберите режим и папку; остальные параметры обычно можно оставить по умолчанию.",
-            wraplength=800,
-        ).pack(anchor="w")
-        row += 1
-
-        mode_box = ttk.LabelFrame(tab, text="Режим работы — выберите явно", padding=(10, 7))
-        mode_box.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-        mode_box.columnconfigure(0, weight=1)
-        mode_box.columnconfigure(1, weight=1)
-        style = ttk.Style(self)
-        style.configure("Mode.TRadiobutton", font=("TkDefaultFont", 10, "bold"), padding=(8, 5))
-        portrait_radio = ttk.Radiobutton(
-            mode_box, text="ПОРТРЕТЫ — выбрать лучший портрет",
-            variable=self.mode_var, value="portrait", style="Mode.TRadiobutton",
-        )
-        portrait_radio.grid(row=0, column=0, sticky="w", padx=(0, 20))
-        group_radio = ttk.Radiobutton(
-            mode_box, text="ГРУППЫ — выбрать лучший групповой кадр",
-            variable=self.mode_var, value="group", style="Mode.TRadiobutton",
-        )
-        group_radio.grid(row=0, column=1, sticky="w")
-        ToolTip(portrait_radio, "Портретный режим: разделение серий по человеку и выбор лучшего портрета.")
-        ToolTip(group_radio, "Групповой режим: один основной RED и, при необходимости, YELLOW-дубли для ручной коррекции.")
-        row += 1
-
-        repeat_mode_row = row
         row = self._combo_row(
             tab,
             row,
-            "Портреты — режим выбора:",
+            "режим выбора:",
             self.repeat_pose_mode_var,
             tuple(PORTRAIT_REPEAT_MODES),
             "Обычный режим ставит RED на каждую найденную серию. Режим разных поз связывает близкие серии одного ребёнка по ArcFace: один самый лучший кадр среди всех его серий получает RED, а YELLOW ставится только на лучшие кадры явно и сильно отличающихся поз. Само разделение DBSCAN/sequential не меняется.",
         )
-        groups = ttk.LabelFrame(tab, text="Только режим «Группы»", padding=7)
-        groups.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(4, 6))
-        self.group_settings_frame = groups
+        row = self._combo_row(
+            tab,
+            row,
+            "профиль параметров серий:",
+            self.series_profile_var,
+            tuple(SERIES_PROFILES) + (SERIES_CUSTOM,),
+            "Рекомендуется: «Сбалансированный». «Меньше повторов» чаще склеивает соседние фрагменты одного ребёнка. «Строже к случайным кадрам» сильнее отбрасывает случайные лица. «Чувствительнее к сложным лицам» полезен для дальних, профильных и частично закрытых лиц.",
+            command=self._on_series_profile_selected,
+        )
+        ttk.Label(tab, textvariable=self.series_profile_desc_var, wraplength=720).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+    def _build_group_options(self, tab):
+        tab.columnconfigure(0, weight=1)
+        groups = ttk.LabelFrame(tab, text="Групповой отбор", padding=7)
+        groups.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(4, 6))
         ttk.Label(
             groups,
             text="Перед оценкой моделью предпочтений: открытые глаза, допустимый поворот головы, резкость и техническое качество проверяются раньше.",
@@ -441,44 +536,30 @@ class MainWindow(tk.Tk):
         )
         c2.grid(row=3, column=0, columnspan=7, sticky="w", pady=(4, 0))
         self.group_camera_attention_check = c2
-        ToolTip(c2, "Только для групп. После проверки пригодности программа защищает кадры без явно отведённых взглядов, затем сравнивает их по выбранной модели предпочтений. Если в первой порции нет надёжного варианта, проверка автоматически расширяется. При отключении используется обычный выбор без критерия взгляда.")
+        ToolTip(c2, "После проверки пригодности программа защищает кадры без явно отведённых взглядов, затем сравнивает их по выбранной модели предпочтений. Если в первой порции нет надёжного варианта, проверка автоматически расширяется. При отключении используется обычный выбор без критерия взгляда.")
         ttk.Label(groups, text="Допустимый поворот / наклон головы, °:").grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
         head_turn = ttk.Spinbox(groups, from_=0, to=90, increment=5, textvariable=self.group_head_turn_var, width=5)
         head_turn.grid(row=4, column=3, columnspan=2, sticky="w", pady=(4, 0))
         ToolTip(head_turn, "По умолчанию 40°. Больше — мягче проверка. Обычные повороты и наклоны в пределах порога не считаются дефектом. 0 отключает проверку поворота головы. Углы приблизительные; наклон к плечу этим параметром не ограничивается. Проверка взгляда включается отдельно.")
         self._numeric_specs.append((self.group_head_turn_var, "Допустимый поворот головы", 0.0, 90.0))
-        row += 1
 
-        series_method_row = row
-        row = self._combo_row(
-            tab,
-            row,
-            "Портреты — метод разделения серий:",
-            self.series_algorithm_var,
-            ("dbscan", "sequential"),
-            "dbscan — сопоставляет лица во всём временном блоке и затем разделяет его на последовательные серии. Обычно это наиболее устойчивый вариант. sequential — сравнивает соседние кадры по порядку съёмки и подтверждает смену человека несколькими кадрами.",
+    def _build_reject_settings(self, tab):
+        tab.columnconfigure(1, weight=1)
+        self._combo_row(
+            tab, 0, "Чувствительность к нерезкости", self.reject_sharpness_preset_var,
+            tuple(REJECT_SHARPNESS_PRESETS),
+            "«Только явный смаз» использует прежние пороги. «Стандартная» повышает чувствительность, "
+            "а «Строгая» чаще помечает пограничные кадры.",
         )
-
-        series_profile_row = row
-        row = self._combo_row(
+        ttk.Label(
             tab,
-            row,
-            "Портреты — профиль параметров серий:",
-            self.series_profile_var,
-            tuple(SERIES_PROFILES) + (SERIES_CUSTOM,),
-            "Рекомендуется: «Сбалансированный». «Меньше повторов» чаще склеивает соседние фрагменты одного ребёнка. «Строже к случайным кадрам» сильнее отбрасывает случайные лица. «Чувствительнее к сложным лицам» полезен для дальних, профильных и частично закрытых лиц.",
-            command=self._on_series_profile_selected,
-        )
-        ttk.Label(tab, textvariable=self.series_profile_desc_var, wraplength=720).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
-        series_desc_row = row
-        row += 1
+            text=("При включённой пометке брака отмеченные кадры исключаются из выбора основного дубля. "
+                  "В группах кадр с браком может пригодиться как донор лица."),
+            wraplength=630,
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
-        self._portrait_only_basic_rows = [repeat_mode_row, series_method_row, series_profile_row, series_desc_row]
-        self._portrait_only_widgets = [
-            widget for r in self._portrait_only_basic_rows for widget in tab.grid_slaves(row=r)
-        ]
-
-        ttk.Separator(tab).grid(row=row, column=0, columnspan=3, sticky="ew", pady=6); row += 1
+    def _build_label_settings(self, tab):
+        row = 0
         row = self._combo_row(
             tab,
             row,
@@ -491,7 +572,7 @@ class MainWindow(tk.Tk):
         row = self._entry_row(
             tab,
             row,
-            "Custom RED label:",
+            "Название красной метки:",
             self.custom_red_var,
             "Используется только при схеме custom. Введите точное название красной метки из Adobe Bridge Preferences → Labels.",
         )
@@ -500,31 +581,20 @@ class MainWindow(tk.Tk):
         row = self._entry_row(
             tab,
             row,
-            "Custom YELLOW label:",
+            "Название жёлтой метки:",
             self.custom_yellow_var,
             "Используется для групп и для портретного режима разных поз. При схеме custom введите точное название жёлтой метки.",
         )
         self._custom_yellow_widgets.extend(self._grid_row_widgets(tab, custom_yellow_row))
-        ttk.Separator(tab).grid(row=row, column=0, columnspan=3, sticky="ew", pady=8); row += 1
-        advanced_check = ttk.Checkbutton(
-            tab,
-            text="Показать расширенные настройки (отдельно: портреты, группы, GPU)",
-            variable=self.advanced_var,
-            command=self._toggle_advanced,
-        )
-        advanced_check.grid(row=row, column=0, columnspan=2, sticky="w", pady=3)
-        ToolTip(advanced_check, "Для большинства съёмок расширенные настройки менять не требуется. Параметры разделены на портретные, групповые и общие/GPU.")
-        row += 1
-        ttk.Button(tab, text="Вернуть все рекомендуемые значения", command=self._reset_defaults).grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self._entry_row(tab, row, "Метка брака:", self.reject_label_var, "Название синей метки из настроек Bridge.")
 
-    def _build_choice_tab(self):
-        tab = self.choice_tab
+    def _build_choice_tab(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
         ttk.Label(
             tab,
             text=(
-                "Только режим «Портреты». Сначала отбраковываются закрытые глаза, нерезкость и плохое "
+                "Сначала отбраковываются закрытые глаза, нерезкость и плохое "
                 "техническое качество; поворот головы разрешён. Только после этого пригодные кадры "
                 "сравниваются по выбранной модели предпочтений. Старые веса глаз/резкости/улыбки больше не "
                 "являются пользовательскими настройками и используются лишь как фиксированный fallback, "
@@ -534,7 +604,7 @@ class MainWindow(tk.Tk):
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
         ttk.Label(
             tab,
-            text="Модель оценки лиц является общей для портретов и групп и выбирается в Расширенные → Общие / GPU.",
+            text="Модель оценки лиц является общей для портретов и групп и выбирается в Настройки → Общие / GPU.",
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8)); row += 1
         row = self._section(tab, row, "Пригодность")
@@ -548,33 +618,15 @@ class MainWindow(tk.Tk):
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
-    def _build_advanced_tab(self):
-        outer = self.advanced_tab
-        outer.rowconfigure(0, weight=1)
-        outer.columnconfigure(0, weight=1)
-        nested = ttk.Notebook(outer)
-        nested.grid(row=0, column=0, sticky="nsew")
-        self.advanced_notebook = nested
+    def _show_page(self, title):
+        for other, page in self.pages.items():
+            if other != title:
+                page.grid_remove()
+        self.pages[title].grid(row=0, column=0, sticky="nsew")
+        self.current_page.set(title)
 
-        # Every advanced page gets its own vertical scroll area.  The notebook
-        # page itself remains the stable object used by _apply_context_states(),
-        # while all settings are built inside a scrollable content frame.
-        portrait_series_tab, portrait_series_content = self._add_scrollable_advanced_page(nested, "Портреты — серии")
-        portrait_detector_tab, portrait_detector_content = self._add_scrollable_advanced_page(nested, "Портреты — детектор")
-        group_tab, group_content = self._add_scrollable_advanced_page(nested, "Группы — лица")
-        runtime_tab, runtime_content = self._add_scrollable_advanced_page(nested, "Общие / GPU")
-
-        self.portrait_series_tab = portrait_series_tab
-        self.portrait_detector_tab = portrait_detector_tab
-        self.group_advanced_tab = group_tab
-        self.runtime_advanced_tab = runtime_tab
-        self._build_series_advanced(portrait_series_content)
-        self._build_portrait_detector_advanced(portrait_detector_content)
-        self._build_group_advanced(group_content)
-        self._build_runtime_advanced(runtime_content)
-
-    def _add_scrollable_advanced_page(self, notebook: ttk.Notebook, title: str) -> tuple[ttk.Frame, ttk.Frame]:
-        host = ttk.Frame(notebook)
+    def _scrollable_settings(self, parent):
+        host = ttk.Frame(parent)
         host.rowconfigure(0, weight=1)
         host.columnconfigure(0, weight=1)
 
@@ -598,7 +650,6 @@ class MainWindow(tk.Tk):
 
         content.bind("<Configure>", update_scrollregion, add="+")
         canvas.bind("<Configure>", fit_content_width, add="+")
-        notebook.add(host, text=title)
 
         # Bind after the page has been fully populated (via after_idle), so the
         # mouse wheel works over labels, entries, spinboxes and checkbuttons as
@@ -641,15 +692,36 @@ class MainWindow(tk.Tk):
         canvas.yview_scroll(units, "units")
         return "break"
 
+    def _build_series_method_settings(self, parent):
+        ttk.Label(
+            parent,
+            text=("В обоих режимах кадры сначала собираются в блоки по времени и номерам файлов. "
+                  "В портретном режиме серии уточняются по лицу одного человека. "
+                  "В групповом режиме границы уточняются по составу участников."),
+            wraplength=680,
+        ).pack(anchor="w", fill="x", pady=(0, 10))
+        portrait = ttk.LabelFrame(parent, text="Портреты", padding=8)
+        portrait.pack(fill="x")
+        self._build_series_advanced(portrait)
+
     def _build_series_advanced(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
-        ttk.Label(tab, text="Только режим «Портреты». Серые параметры сейчас не участвуют в выбранном методе. Это позволяет видеть все настройки, но сразу понимать, какие реально работают.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
+        row = self._combo_row(
+            tab,
+            row,
+            "Метод разделения серий:",
+            self.series_algorithm_var,
+            ("dbscan", "sequential"),
+            "dbscan — сопоставляет лица во всём временном блоке и затем разделяет его на последовательные серии. Обычно это наиболее устойчивый вариант. sequential — сравнивает соседние кадры по порядку съёмки и подтверждает смену человека несколькими кадрами.",
+        )
+
+        ttk.Label(tab, text="Серые поля относятся к другому методу или к отключённой проверке.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
 
         row = self._section(tab, row, "Метод разделения")
         ttk.Label(
             tab,
-            text="Метод DBSCAN/sequential выбирается на основном экране; здесь настраиваются только параметры выбранного метода.",
+            text="Параметры ниже применяются к выбранному методу разделения серий.",
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 6)); row += 1
 
@@ -719,7 +791,7 @@ class MainWindow(tk.Tk):
         row = self._spin_row(tab, row, "Допуск кадров без embedding:", self.no_face_tolerance_var, 0, 8, 1,
             "Используется обоими методами. Рекомендуется: 2–4; по умолчанию 3.")
         row = self._spin_row(tab, row, "Макс. пауза внутри блока, сек:", self.gap_var, 0.3, 60.0, 0.5,
-            "Общий грубый временной блок до разделения по личности; по умолчанию 12 с.")
+            "Граница предварительного временного блока. По умолчанию 12 с.")
         row = self._spin_row(tab, row, "Макс. пропуск номера файла:", self.name_gap_var, 1, 30, 1,
             "Общий параметр. По умолчанию 5. Увеличьте, если часть кадров удалена.")
         row = self._spin_row(tab, row, "Объединение через паузу, сек:", self.cross_merge_seconds_var, 0.0, 180.0, 5.0,
@@ -728,33 +800,31 @@ class MainWindow(tk.Tk):
             "Общий финальный порог объединения соседних серий; по умолчанию 0.30.")
         row = self._spin_row(tab, row, "Мин. кадров итоговой серии:", self.min_frames_var, 1, 20, 1,
             "Общий финальный фильтр. Рекомендуется 2. Для настоящих одиночных портретов можно поставить 1.")
-        ttk.Button(tab, text="Рекомендуемые базовые параметры портретных серий", command=lambda: self._apply_series_profile("Сбалансированный")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Button(tab, text="Восстановить базовые параметры серий", command=lambda: self._apply_series_profile("Сбалансированный")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
     def _build_portrait_detector_advanced(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
-        ttk.Label(tab, text="Только режим «Портреты». Эти параметры управляют разрешением preview и детектором лиц при портретном анализе. На группы они не влияют.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
-        row = self._spin_row(tab, row, "Портреты — preview, длинная сторона:", self.preview_var, 1024, 5000, 128,
+        row = self._spin_row(tab, row, "preview, длинная сторона:", self.preview_var, 1024, 5000, 128,
             "Рекомендуется: 1800–2400 px; по умолчанию 2048.")
-        row = self._spin_row(tab, row, "Портреты — порог детектора:", self.det_thresh_var, 0.10, 0.80, 0.05,
+        row = self._spin_row(tab, row, "порог детектора:", self.det_thresh_var, 0.10, 0.80, 0.05,
             "Рекомендуется: 0.20–0.30; по умолчанию 0.25.")
-        row = self._spin_row(tab, row, "Портреты — размер детектора, px:", self.det_size_portrait_var, 320, 1280, 32,
+        row = self._spin_row(tab, row, "размер детектора, px:", self.det_size_portrait_var, 320, 1280, 32,
             "Рекомендуется: 640; 800–1024 для ростовых/дальних кадров. Кратно 32.")
-        row = self._spin_row(tab, row, "Портреты — мин. площадь лица, %:", self.face_min_pct_var, 0.01, 5.0, 0.01,
+        row = self._spin_row(tab, row, "мин. площадь лица, %:", self.face_min_pct_var, 0.01, 5.0, 0.01,
             "Рекомендуется: 0.03–0.15%; по умолчанию 0.05%.")
 
     def _build_group_advanced(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
-        ttk.Label(tab, text="Только режим «Группы». Здесь настраиваются основной детектор и финальная проверка взгляда в повышенном разрешении.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
         row = self._section(tab, row, "Основной проход")
-        row = self._spin_row(tab, row, "Группы — preview, длинная сторона:", self.group_preview_var, 1600, 6000, 128,
+        row = self._spin_row(tab, row, "preview, длинная сторона:", self.group_preview_var, 1600, 6000, 128,
             "По умолчанию 3200. Больше → лучше распознаются дальние лица, но медленнее декодирование.")
-        row = self._spin_row(tab, row, "Группы — размер детектора, px:", self.group_det_size_var, 512, 2048, 32,
+        row = self._spin_row(tab, row, "размер детектора, px:", self.group_det_size_var, 512, 2048, 32,
             "По умолчанию 1024. Это основной быстрый проход, который формирует stable roster.")
-        row = self._spin_row(tab, row, "Группы — порог детектора:", self.group_det_thresh_var, 0.08, 0.60, 0.01,
+        row = self._spin_row(tab, row, "порог детектора:", self.group_det_thresh_var, 0.08, 0.60, 0.01,
             "По умолчанию 0.22. Меньше → чувствительнее, но больше ложных лиц.")
-        row = self._spin_row(tab, row, "Группы — мин. площадь лица, %:", self.group_min_face_pct_var, 0.005, 1.0, 0.005,
+        row = self._spin_row(tab, row, "мин. площадь лица, %:", self.group_min_face_pct_var, 0.005, 1.0, 0.005,
             "По умолчанию 0.035%. Отсекает слишком слабые/фоновые детекции при формировании stable roster.")
         row = self._section(tab, row, "Взгляд в камеру — финальная проверка")
         ttk.Label(
@@ -929,97 +999,29 @@ class MainWindow(tk.Tk):
         return code
 
     def _apply_context_states(self):
-        if not hasattr(self, "notebook"):
+        if not hasattr(self, "pages"):
             return
-        mode = self.mode_var.get()
-        portrait = mode == "portrait"
-        group = mode == "group"
         algorithm = self.series_algorithm_var.get().strip().lower()
-
-        # Advanced tabs stay visible as documentation, but irrelevant tabs are
-        # disabled so it is immediately obvious which settings can affect a run.
-        adv = getattr(self, "advanced_notebook", None)
-        if adv is not None:
-            for tab, enabled in (
-                (getattr(self, "portrait_series_tab", None), portrait),
-                (getattr(self, "portrait_detector_tab", None), portrait),
-                (getattr(self, "group_advanced_tab", None), group),
-                (getattr(self, "runtime_advanced_tab", None), True),
-            ):
-                if tab is not None:
-                    try:
-                        adv.tab(tab, state="normal" if enabled else "disabled")
-                    except tk.TclError:
-                        pass
-            try:
-                selected = adv.select()
-                if selected and str(adv.tab(selected, "state")) == "disabled":
-                    adv.select(self.group_advanced_tab if group else self.portrait_series_tab)
-            except tk.TclError:
-                pass
-
-        repeat_enabled = portrait and self._repeat_pose_mode_code() == "best_red_pose_yellow"
-        self._set_widgets_enabled(self._dbscan_only_widgets, portrait and algorithm == "dbscan")
-        self._set_widgets_enabled(self._sequential_only_widgets, portrait and algorithm == "sequential")
-        self._set_widgets_enabled(self._portrait_boundary_guard_option_widgets, portrait and bool(self.portrait_boundary_guard_var.get()))
+        repeat_enabled = self._repeat_pose_mode_code() == "best_red_pose_yellow"
+        self._set_widgets_enabled(self._dbscan_only_widgets, algorithm == "dbscan")
+        self._set_widgets_enabled(self._sequential_only_widgets, algorithm == "sequential")
+        self._set_widgets_enabled(self._portrait_boundary_guard_option_widgets, bool(self.portrait_boundary_guard_var.get()))
         self._set_widgets_enabled(self._portrait_repeat_option_widgets, repeat_enabled)
         self._set_widgets_enabled(self._portrait_repeat_basic_option_widgets, repeat_enabled)
-        camera_enabled = group and bool(self.group_camera_attention_var.get())
+        camera_enabled = bool(self.group_camera_attention_var.get())
         self._set_widgets_enabled(self._camera_attention_option_widgets, camera_enabled)
         self._set_widgets_enabled(self._camera_attention_detector_widgets, camera_enabled)
-        self._set_widgets_enabled(self._yellow_option_widgets, group and bool(self.group_find_candidates_var.get()))
+        self._set_widgets_enabled(self._yellow_option_widgets, bool(self.group_find_candidates_var.get()))
         self._set_widgets_enabled(self._custom_red_widgets, self.scheme_var.get().strip().lower() == "custom")
         self._set_widgets_enabled(
             self._custom_yellow_widgets,
-            (group or repeat_enabled) and self.scheme_var.get().strip().lower() == "custom",
+            self.scheme_var.get().strip().lower() == "custom",
         )
         parallel_enabled = bool(self.parallel_face_analysis_var.get())
         self._set_widgets_enabled(self._parallel_face_option_widgets, parallel_enabled)
         safe_vram = bool(self.gpu_memory_safe_mode_var.get())
         self._set_widgets_enabled(self._gpu_memory_safe_option_widgets, safe_vram)
         self._set_widgets_enabled(self._gpu_secondary_worker_widgets, safe_vram and parallel_enabled)
-
-    def _apply_mode_ui(self):
-        mode = self.mode_var.get()
-        if not hasattr(self, "notebook"):
-            return
-        if mode == "group":
-            if hasattr(self, "group_settings_frame"):
-                self.group_settings_frame.grid()
-            for widget in getattr(self, "_portrait_only_widgets", []):
-                widget.grid_remove()
-            try:
-                if str(self.notebook.tab(self.choice_tab, "state")) != "hidden":
-                    if self.notebook.select() == str(self.choice_tab):
-                        self.notebook.select(self.basic_tab)
-                    self.notebook.hide(self.choice_tab)
-            except tk.TclError:
-                pass
-        else:
-            if hasattr(self, "group_settings_frame"):
-                self.group_settings_frame.grid_remove()
-            for widget in getattr(self, "_portrait_only_widgets", []):
-                widget.grid()
-            try:
-                if str(self.notebook.tab(self.choice_tab, "state")) == "hidden":
-                    self.notebook.add(self.choice_tab, text="Портреты — критерии")
-            except tk.TclError:
-                pass
-
-        self._apply_context_states()
-
-    def _toggle_advanced(self):
-        want = bool(self.advanced_var.get())
-        hidden = str(self.notebook.tab(self.advanced_tab, "state")) == "hidden"
-        if want and hidden:
-            self.notebook.add(self.advanced_tab, text="Расширенные")
-            self.notebook.select(self.advanced_tab)
-        elif not want and not hidden:
-            if self.notebook.select() == str(self.advanced_tab):
-                self.notebook.select(self.basic_tab)
-            self.notebook.hide(self.advanced_tab)
-        self._advanced_visible = want
-        self._apply_context_states()
 
     def _install_profile_traces(self):
         series_vars = (
@@ -1142,6 +1144,9 @@ class MainWindow(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def _validate_settings(self) -> bool:
+        if not self.choose_var.get() and not self.reject_var.get():
+            messagebox.showwarning("Photo Select AI", "Выберите хотя бы одно действие.")
+            return False
         inactive_vars = set()
         if not self.gpu_memory_safe_mode_var.get():
             inactive_vars.update(id(v) for v in (
@@ -1327,13 +1332,16 @@ class MainWindow(tk.Tk):
                     "group_long_edge": int(self.group_preview_var.get()),
                 },
                 "group": group_rules,
+                "rejects": REJECT_SHARPNESS_PRESETS[self.reject_sharpness_preset_var.get()],
                 "xmp": {
+                    "reject_label": self.reject_label_var.get().strip(),
                     "scheme": self.scheme_var.get(),
                     "custom_red": self.custom_red_var.get().strip() or "Select",
                     "custom_yellow": self.custom_yellow_var.get().strip() or "Second",
                 },
                 "runtime": {
                     "mode": self.mode_var.get(),
+                    "choose_best": self.choose_var.get(), "mark_rejects": self.reject_var.get(),
                     "cpu_workers": int(self.cpu_workers_var.get()),
                     "parallel_face_analysis": bool(self.parallel_face_analysis_var.get()),
                     "parallel_face_workers": int(self.parallel_face_workers_var.get()),
@@ -1360,6 +1368,11 @@ class MainWindow(tk.Tk):
         self.progress_var.set(0)
         self.progress_text_var.set("0.0%")
         self._last_gui_progress = 0.0
+        self.history.configure(state="normal")
+        self.history.delete("1.0", "end")
+        self.history.configure(state="disabled")
+        self._show_page("Работа")
+        self.status_var.set("Подготовка анализа…")
         self.cancel_event.clear()
         self._set_running_state(True)
         mode_name = "групповой" if self.mode_var.get() == "group" else "портретный"
@@ -1411,7 +1424,7 @@ class MainWindow(tk.Tk):
 
     def _poll_events(self):
         try:
-            while True:
+            for _ in range(100):
                 kind, payload = self.events.get_nowait()
                 if kind == "progress":
                     p, m = payload
@@ -1428,6 +1441,7 @@ class MainWindow(tk.Tk):
                     self.progress_var.set(self._last_gui_progress)
                     self.progress_text_var.set(f"{self._last_gui_progress:.1f}%")
                     self.status_var.set(str(m))
+                    self._show_history(f"{value:5.1f}%   {m}")
                 elif kind == "message":
                     self._append(str(payload) + "\n")
                 elif kind == "hardware":
@@ -1465,6 +1479,8 @@ class MainWindow(tk.Tk):
                             )
                         else:
                             self.status_var.set(f"Готово: выбрано {stats.portrait_selected} портретов")
+                    if self.reject_var.get():
+                        self.status_var.set(self.status_var.get() + f" | Брак: {stats.rejects_marked}")
                 elif kind == "cancelled":
                     self.worker = None
                     self._set_running_state(False)
@@ -1498,18 +1514,30 @@ class MainWindow(tk.Tk):
         if hasattr(self, "start_btn"):
             self.start_btn.configure(state="normal" if enabled else "disabled")
 
+    def _show_history(self, value: str):
+        follow = self.history.yview()[1] >= 0.999
+        self.history.configure(state="normal")
+        self.history.insert("end", value + "\n")
+        if int(self.history.index("end-1c").split(".")[0]) > 1200:
+            self.history.delete("1.0", "201.0")
+        if follow:
+            self.history.see("end")
+        self.history.configure(state="disabled")
+
     def _append(self, text: str):
-        # GUI messages remain available in both the launch console and
-        # logs/photo_select_ai.log without reserving screen space for a Text
-        # widget. Strip only the trailing newline because logging adds its own.
         value = str(text).rstrip("\r\n")
         if value:
             logging.getLogger("photo_select_ai").info(value)
+            self._show_history(value)
 
     def _reset_defaults(self):
         c = self.base_config; p = c["portrait"]
         self._applying_profile = True
         try:
+            self.choose_var.set(c["runtime"].get("choose_best", True))
+            self.reject_var.set(c["runtime"].get("mark_rejects", False))
+            self.reject_sharpness_preset_var.set("Только явный смаз")
+            self.reject_label_var.set(c["xmp"].get("reject_label", "Review"))
             self.mode_var.set(str(c.get("runtime", {}).get("mode", "portrait")))
             self.provider_var.set(str(c["analysis"].get("insightface_provider", "auto")))
             self.cuda_algo_var.set(str(c["analysis"].get("insightface_cuda_conv_algo", "HEURISTIC")))
@@ -1528,7 +1556,9 @@ class MainWindow(tk.Tk):
             self.repeat_pose_max_series_gap_var.set(int(p.get("repeat_pose_max_series_gap", 3))); self.repeat_pose_max_seconds_var.set(float(p.get("repeat_pose_max_seconds", 180.0))); self.repeat_pose_min_evidence_var.set(int(p.get("repeat_pose_min_evidence", 2))); self.repeat_pose_distance_var.set(float(p.get("repeat_pose_max_centroid_distance", 0.24))); self.repeat_pose_pair_similarity_var.set(float(p.get("repeat_pose_min_pair_similarity", 0.68))); self.repeat_pose_vote_fraction_var.set(float(p.get("repeat_pose_min_vote_fraction", 0.65))); self.repeat_pose_cohesion_var.set(float(p.get("repeat_pose_min_cohesion", 0.78))); self.repeat_pose_margin_var.set(float(p.get("repeat_pose_min_margin", 0.035))); self.repeat_pose_max_yellows_var.set(int(p.get("repeat_pose_max_yellows", 3))); self.repeat_pose_min_pose_frames_var.set(int(p.get("repeat_pose_min_pose_frames", 2))); self.repeat_pose_min_head_conf_var.set(float(p.get("repeat_pose_min_head_confidence", 0.30))); self.repeat_pose_yaw_delta_var.set(float(p.get("repeat_pose_min_yaw_delta_deg", 20.0))); self.repeat_pose_pitch_delta_var.set(float(p.get("repeat_pose_min_pitch_delta_deg", 16.0))); self.repeat_pose_center_shift_var.set(float(p.get("repeat_pose_min_center_shift", 0.11))); self.repeat_pose_scale_change_var.set(float(p.get("repeat_pose_min_scale_change", 0.32)))
             self.det_thresh_var.set(float(c["analysis"].get("insightface_det_thresh", 0.25))); self.det_size_portrait_var.set(int(c["analysis"].get("insightface_det_size_portrait", 640))); self.face_min_pct_var.set(float(c["analysis"].get("face_min_fraction", 0.0005)) * 100.0)
             self.group_preview_var.set(int(c["preview"].get("group_long_edge", 3200)))
-            self.custom_yellow_var.set(str(c["xmp"].get("custom_yellow", "Second")))
+            self.scheme_var.set(c["xmp"]["scheme"])
+            self.custom_red_var.set(c["xmp"]["custom_red"])
+            self.custom_yellow_var.set(c["xmp"].get("custom_yellow", "Second"))
             self.group_head_turn_var.set(float(c.get("group", {}).get("max_head_turn_deg", 40.0)))
             self.group_min_people_var.set(int(c.get("group", {}).get("min_people", 4)))
             self.group_det_size_var.set(int(c.get("analysis", {}).get("insightface_det_size_group", 1024)))
@@ -1547,11 +1577,12 @@ class MainWindow(tk.Tk):
             self.portrait_preference_model_var.set(
                 _normalize_preference_model_label(pref_code, self.personal_preference_available)
             )
-            self.series_profile_var.set("Сбалансированный")
+            self.series_profile_var.set(self._infer_series_profile())
         finally:
             self._applying_profile = False
         self._update_profile_descriptions()
         self.status_var.set("Рекомендуемые настройки восстановлены")
+        self._save_current_ui_state()
 
     def _detect_hardware(self):
         hw = detect_hardware()
@@ -1559,16 +1590,99 @@ class MainWindow(tk.Tk):
         self.events.put(("hardware", f"{hw.summary} | ONNX: {providers}"))
 
     def _save_current_ui_state(self):
-        save_ui_state({
+        fields = {
             "state_version": UI_STATE_VERSION,
-            "group_head_turn": self.group_head_turn_var.get(),
-            "folder": self.folder_var.get(), "mode": self.mode_var.get(), "preview": self.preview_var.get(), "group_preview": self.group_preview_var.get(), "scheme": self.scheme_var.get(), "custom_red": self.custom_red_var.get(), "custom_yellow": self.custom_yellow_var.get(), "group_min_people": self.group_min_people_var.get(), "group_min_extra": self.group_min_extra_var.get(), "group_max_extra": self.group_max_extra_var.get(), "group_find_candidates": self.group_find_candidates_var.get(), "group_det_size": self.group_det_size_var.get(), "group_det_thresh": self.group_det_thresh_var.get(), "group_min_face_pct": self.group_min_face_pct_var.get(), "group_camera_attention": self.group_camera_attention_var.get(), "group_camera_attention_shortlist": self.group_camera_attention_shortlist_var.get(), "group_camera_attention_preview": self.group_camera_attention_preview_var.get(), "group_camera_attention_det_size": self.group_camera_attention_det_size_var.get(), "group_camera_attention_min_eye_px": self.group_camera_attention_min_eye_px_var.get(),
-            "advanced_visible": bool(self.advanced_var.get()),
-            "insightface_provider": self.provider_var.get(), "cuda_conv_algo": self.cuda_algo_var.get(), "cuda_fallback": self.cuda_fallback_var.get(), "cpu_workers": self.cpu_workers_var.get(), "parallel_face_analysis": self.parallel_face_analysis_var.get(), "parallel_face_workers": self.parallel_face_workers_var.get(), "gpu_memory_safe_mode": self.gpu_memory_safe_mode_var.get(), "gpu_session_mem_limit_gb": self.gpu_session_mem_limit_gb_var.get(), "group_secondary_face_workers": self.group_secondary_face_workers_var.get(), "group_gpu_recycle_every": self.group_gpu_recycle_every_var.get(),
-            "gap": self.gap_var.get(), "name_gap": self.name_gap_var.get(), "min_frames": self.min_frames_var.get(), "series_algorithm": self.series_algorithm_var.get(), "sequential_similarity": self.sequential_similarity_var.get(), "sequential_confirm_frames": self.sequential_confirm_frames_var.get(), "dbscan_distance": self.dbscan_distance_var.get(), "dbscan_min_samples": self.dbscan_min_samples_var.get(), "segment_merge_distance": self.segment_merge_distance_var.get(), "min_confirmed_frames": self.min_confirmed_frames_var.get(), "confirm_det_thresh": self.confirm_det_thresh_var.get(), "confirm_face_min_pct": self.confirm_face_min_pct_var.get(), "cross_merge_seconds": self.cross_merge_seconds_var.get(), "cross_merge_distance": self.cross_merge_distance_var.get(), "no_face_tolerance": self.no_face_tolerance_var.get(), "portrait_boundary_guard": self.portrait_boundary_guard_var.get(), "portrait_boundary_guard_window": self.portrait_boundary_guard_window_var.get(), "portrait_boundary_guard_min_evidence": self.portrait_boundary_guard_min_evidence_var.get(), "portrait_boundary_guard_distance": self.portrait_boundary_guard_distance_var.get(), "portrait_boundary_guard_margin": self.portrait_boundary_guard_margin_var.get(), "repeat_pose_mode": self._repeat_pose_mode_code(), "repeat_pose_max_series_gap": self.repeat_pose_max_series_gap_var.get(), "repeat_pose_max_seconds": self.repeat_pose_max_seconds_var.get(), "repeat_pose_min_evidence": self.repeat_pose_min_evidence_var.get(), "repeat_pose_distance": self.repeat_pose_distance_var.get(), "repeat_pose_pair_similarity": self.repeat_pose_pair_similarity_var.get(), "repeat_pose_vote_fraction": self.repeat_pose_vote_fraction_var.get(), "repeat_pose_cohesion": self.repeat_pose_cohesion_var.get(), "repeat_pose_margin": self.repeat_pose_margin_var.get(), "repeat_pose_max_yellows": self.repeat_pose_max_yellows_var.get(), "repeat_pose_min_pose_frames": self.repeat_pose_min_pose_frames_var.get(), "repeat_pose_min_head_conf": self.repeat_pose_min_head_conf_var.get(), "repeat_pose_yaw_delta": self.repeat_pose_yaw_delta_var.get(), "repeat_pose_pitch_delta": self.repeat_pose_pitch_delta_var.get(), "repeat_pose_center_shift": self.repeat_pose_center_shift_var.get(), "repeat_pose_scale_change": self.repeat_pose_scale_change_var.get(), "insightface_det_thresh": self.det_thresh_var.get(), "det_size_portrait": self.det_size_portrait_var.get(), "face_min_pct": self.face_min_pct_var.get(),
-            "eye_threshold": self.eye_threshold_var.get(),
+            "reject_sharpness_preset": self.reject_sharpness_preset_var,
+            "group_head_turn": self.group_head_turn_var,
+            "choose_best": self.choose_var,
+            "mark_rejects": self.reject_var,
+            "reject_label": self.reject_label_var,
+            "folder": self.folder_var,
+            "mode": self.mode_var,
+            "preview": self.preview_var,
+            "group_preview": self.group_preview_var,
+            "scheme": self.scheme_var,
+            "custom_red": self.custom_red_var,
+            "custom_yellow": self.custom_yellow_var,
+            "group_min_people": self.group_min_people_var,
+            "group_min_extra": self.group_min_extra_var,
+            "group_max_extra": self.group_max_extra_var,
+            "group_find_candidates": self.group_find_candidates_var,
+            "group_det_size": self.group_det_size_var,
+            "group_det_thresh": self.group_det_thresh_var,
+            "group_min_face_pct": self.group_min_face_pct_var,
+            "group_camera_attention": self.group_camera_attention_var,
+            "group_camera_attention_shortlist": self.group_camera_attention_shortlist_var,
+            "group_camera_attention_preview": self.group_camera_attention_preview_var,
+            "group_camera_attention_det_size": self.group_camera_attention_det_size_var,
+            "group_camera_attention_min_eye_px": self.group_camera_attention_min_eye_px_var,
+            "insightface_provider": self.provider_var,
+            "cuda_conv_algo": self.cuda_algo_var,
+            "cuda_fallback": self.cuda_fallback_var,
+            "cpu_workers": self.cpu_workers_var,
+            "parallel_face_analysis": self.parallel_face_analysis_var,
+            "parallel_face_workers": self.parallel_face_workers_var,
+            "gpu_memory_safe_mode": self.gpu_memory_safe_mode_var,
+            "gpu_session_mem_limit_gb": self.gpu_session_mem_limit_gb_var,
+            "group_secondary_face_workers": self.group_secondary_face_workers_var,
+            "group_gpu_recycle_every": self.group_gpu_recycle_every_var,
+            "gap": self.gap_var,
+            "name_gap": self.name_gap_var,
+            "min_frames": self.min_frames_var,
+            "series_algorithm": self.series_algorithm_var,
+            "sequential_similarity": self.sequential_similarity_var,
+            "sequential_confirm_frames": self.sequential_confirm_frames_var,
+            "dbscan_distance": self.dbscan_distance_var,
+            "dbscan_min_samples": self.dbscan_min_samples_var,
+            "segment_merge_distance": self.segment_merge_distance_var,
+            "min_confirmed_frames": self.min_confirmed_frames_var,
+            "confirm_det_thresh": self.confirm_det_thresh_var,
+            "confirm_face_min_pct": self.confirm_face_min_pct_var,
+            "cross_merge_seconds": self.cross_merge_seconds_var,
+            "cross_merge_distance": self.cross_merge_distance_var,
+            "no_face_tolerance": self.no_face_tolerance_var,
+            "portrait_boundary_guard": self.portrait_boundary_guard_var,
+            "portrait_boundary_guard_window": self.portrait_boundary_guard_window_var,
+            "portrait_boundary_guard_min_evidence": self.portrait_boundary_guard_min_evidence_var,
+            "portrait_boundary_guard_distance": self.portrait_boundary_guard_distance_var,
+            "portrait_boundary_guard_margin": self.portrait_boundary_guard_margin_var,
+            "repeat_pose_mode": self._repeat_pose_mode_code(),
+            "repeat_pose_max_series_gap": self.repeat_pose_max_series_gap_var,
+            "repeat_pose_max_seconds": self.repeat_pose_max_seconds_var,
+            "repeat_pose_min_evidence": self.repeat_pose_min_evidence_var,
+            "repeat_pose_distance": self.repeat_pose_distance_var,
+            "repeat_pose_pair_similarity": self.repeat_pose_pair_similarity_var,
+            "repeat_pose_vote_fraction": self.repeat_pose_vote_fraction_var,
+            "repeat_pose_cohesion": self.repeat_pose_cohesion_var,
+            "repeat_pose_margin": self.repeat_pose_margin_var,
+            "repeat_pose_max_yellows": self.repeat_pose_max_yellows_var,
+            "repeat_pose_min_pose_frames": self.repeat_pose_min_pose_frames_var,
+            "repeat_pose_min_head_conf": self.repeat_pose_min_head_conf_var,
+            "repeat_pose_yaw_delta": self.repeat_pose_yaw_delta_var,
+            "repeat_pose_pitch_delta": self.repeat_pose_pitch_delta_var,
+            "repeat_pose_center_shift": self.repeat_pose_center_shift_var,
+            "repeat_pose_scale_change": self.repeat_pose_scale_change_var,
+            "insightface_det_thresh": self.det_thresh_var,
+            "det_size_portrait": self.det_size_portrait_var,
+            "face_min_pct": self.face_min_pct_var,
+            "eye_threshold": self.eye_threshold_var,
             "portrait_preference_model": self._portrait_preference_model_code(),
-        })
+        }
+        state = {}
+        for key, field in fields.items():
+            try:
+                state[key] = field.get() if isinstance(field, tk.Variable) else field
+            except tk.TclError:
+                # A partially edited number must not discard the other settings.
+                if key in self.state_data:
+                    state[key] = self.state_data[key]
+        try:
+            save_ui_state(state)
+        except OSError as exc:
+            logging.getLogger("photo_select_ai").exception("Could not save UI settings")
+            messagebox.showwarning("Настройки", f"Не удалось сохранить настройки.\n{exc}", parent=self)
+        else:
+            self.state_data = state
 
     def _on_close(self):
         # Persist the current UI values independently from shutdown.  _start()

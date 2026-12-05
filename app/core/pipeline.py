@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import csv
+import os
+import tempfile
+from app.analysis.rejects import assess_block
 import gc
 import logging
 import queue
@@ -162,14 +166,7 @@ class AnalysisPipeline:
             "после начала commit отмена применяется только к следующему запуску."
         )
 
-        # RED and YELLOW cleanup is unconditional. The final plan must never
-        # depend on labels left by a previous run. Cleanup is still deferred
-        # until all analysis has completed successfully, so cancellation/errors
-        # before commit leave the existing metadata untouched.
-        self.message(
-            "Финальная запись: сначала очищаются все найденные старые "
-            "RED/YELLOW, затем записывается новый план."
-        )
+        self.message("Обновление меток для выбранных действий.")
         for completed, key in enumerate(resource_keys, start=1):
             physical = sorted(
                 resources[key],
@@ -181,8 +178,11 @@ class AnalysisPipeline:
             resource_cleared = False
             for photo in physical:
                 try:
-                    resource_cleared = writer.clear_label(photo, "red") or resource_cleared
-                    resource_cleared = writer.clear_label(photo, "yellow") or resource_cleared
+                    if self.config["runtime"].get("choose_best", True):
+                        resource_cleared = writer.clear_label(photo, "red") or resource_cleared
+                        resource_cleared = writer.clear_label(photo, "yellow") or resource_cleared
+                    if self.config["runtime"].get("mark_rejects", False):
+                        resource_cleared = writer.clear_label(photo, "reject") or resource_cleared
                 except Exception as exc:
                     metadata_error_keys.add(key)
                     self.log.error(
@@ -657,9 +657,19 @@ class AnalysisPipeline:
                     "Для безопасности RED/YELLOW не изменялись. Подробности записаны в журнал."
                 )
 
-            if self.mode == "group":
+            choose = self.config["runtime"].get("choose_best", True)
+            marking = self.config["runtime"].get("mark_rejects", False)
+            if not choose and not marking:
+                raise ValueError("Выберите хотя бы одно действие")
+            rejected = {}
+            if marking:
+                for block in all_candidate_assessments:
+                    assess_block(stabilize_group_frame_order(block) if self.mode == "group" else block,
+                                 self.mode, self._check_cancelled, self.config.get("rejects"))
+                    rejected.update((self._metadata_resource_key(f.photo), f) for f in block if f.reject_reason)
+            if choose and self.mode == "group":
                 self._run_group_mode(all_candidate_assessments, writer, stats, selections)
-            else:
+            elif choose:
                 self._run_portrait_mode(all_candidate_assessments, writer, stats, selections)
 
             # Never replace a previous RED/YELLOW plan with an empty or known
@@ -677,7 +687,8 @@ class AnalysisPipeline:
                     "серии остались без RED. Для безопасности метки не изменялись."
                 )
             has_red = any(str(selection.label_role).lower() == "red" for selection in selections)
-            if not selections or not has_red:
+            if choose and not has_red and not (marking and rejected and all(
+                    f.reject_reason for block in all_candidate_assessments for f in block)):
                 self.message(
                     "Подходящие серии/кадры для RED не найдены. Финальная запись не начата; "
                     "существующие RED/YELLOW сохранены."
@@ -689,7 +700,18 @@ class AnalysisPipeline:
 
             self.progress(99.0, "План меток: формирование итогового RED/YELLOW плана")
             metadata_plan = self._build_metadata_plan(selections)
-            if not metadata_plan:
+            protected = set()
+            if marking:
+                if not choose:
+                    for photo in metadata_photos:
+                        self._check_cancelled()
+                        key = self._metadata_resource_key(photo)
+                        if key in rejected and writer.has_other_label(photo):
+                            protected.add(key)
+                for key in rejected:
+                    if key not in protected:
+                        metadata_plan.setdefault(key, "reject")
+            if choose and not marking and not metadata_plan:
                 raise AnalysisIncompleteError(
                     "Внутренняя ошибка: итоговый план RED/YELLOW пуст. Метки не изменялись."
                 )
@@ -697,6 +719,28 @@ class AnalysisPipeline:
             self._apply_metadata_changes(
                 metadata_photos, writer, selections, stats, metadata_plan
             )
+            if marking:
+                stats.rejects_marked = sum(role == "reject" for role in metadata_plan.values())
+                target = folder / "PhotoSelectAI_rejects.csv"
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="", dir=folder,
+                                                 delete=False) as report:
+                    temp_path = Path(report.name)
+                    try:
+                        rows = csv.writer(report, delimiter=";")
+                        rows.writerow(["Файл", "Причины", "Результат"])
+                        for key, frame in sorted(rejected.items()):
+                            role = metadata_plan.get(key)
+                            status = {"reject":"Брак", "yellow":"YELLOW — донор", "red":"RED"}.get(role, "Сохранена прежняя метка")
+                            rows.writerow([frame.photo.path.relative_to(folder), frame.reject_reason, status])
+                    except BaseException:
+                        report.close()
+                        temp_path.unlink(missing_ok=True)
+                        raise
+                try:
+                    os.replace(temp_path, target)
+                finally:
+                    temp_path.unlink(missing_ok=True)
+                self.message(f"Отмечено как брак: {stats.rejects_marked}. Отчёт: {target}")
         finally:
             self._active_stats = None
             if self.config["runtime"].get("cleanup_temp_on_exit", True):
@@ -793,6 +837,9 @@ class AnalysisPipeline:
                     stats.skipped_short_series += 1
                     continue
                 stats.series_processed += 1
+                usable = [f for f in usable if not f.reject_reason]
+                if not usable:
+                    continue
                 stats.portrait_series += 1
                 sel = select_portrait(usable, self.config)
                 if not sel:
@@ -819,6 +866,9 @@ class AnalysisPipeline:
                 stats.skipped_short_series += 1
                 continue
             stats.series_processed += 1
+            usable = [f for f in usable if not f.reject_reason]
+            if not usable:
+                continue
             stats.portrait_series += 1
             sel = select_portrait(usable, self.config)
             if not sel:
@@ -1298,7 +1348,8 @@ class AnalysisPipeline:
                         f"закрыто YELLOW={diag.covered_problems}, без подходящего дубля={diag.unresolved_problems}"
                     )
                 if result.main is None:
-                    stats.series_without_selection += 1
+                    if not all(f.reject_reason for f in frames):
+                        stats.series_without_selection += 1
                     completed_weight += weight
                     self.progress(group_end, f"Группа {group_idx}/{len(group_like)}: пропущена")
                     recycle_dedicated_attention_pool(group_idx)

@@ -260,9 +260,7 @@ function Download-InsightFace {
     $required = @(
         "det_10g.onnx",
         "w600k_r50.onnx",
-        "2d106det.onnx",
-        "1k3d68.onnx",
-        "genderage.onnx"
+        "2d106det.onnx"
     )
     $packOk = $true
     foreach ($name in $required) {
@@ -320,8 +318,8 @@ function Download-InsightFace {
         # buffalo_l untouched. The directory swap below also has a rollback.
         New-Item -ItemType Directory -Force -Path $InsightFaceRoot | Out-Null
         New-Item -ItemType Directory -Force -Path $stagePack | Out-Null
-        Get-ChildItem -Path $source -File | ForEach-Object {
-            Copy-Item -Force $_.FullName (Join-Path $stagePack $_.Name)
+        foreach ($name in $required) {
+            Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $stagePack $name)
         }
         foreach ($name in $required) {
             $stageFile = Join-Path $stagePack $name

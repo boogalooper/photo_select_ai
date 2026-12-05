@@ -1,6 +1,8 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-cd /d "%~dp0"
+pushd "%~dp0" || exit /b 1
+set "PHOTOSELECT_CONSOLE="
+if /i "%~1"=="--console" set "PHOTOSELECT_CONSOLE=1"
 title Photo Select AI launcher
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
@@ -49,7 +51,27 @@ echo Facial Beauty Prediction is optional at runtime; if unavailable, the app us
 
 :models_ready
 echo [5/5] Opening Photo Select AI...
+if defined PHOTOSELECT_CONSOLE goto :console_gui
+if not "%~2"=="" goto :cli
+set "FIRST_ARG=%~1"
+if not defined FIRST_ARG goto :gui
+if "%FIRST_ARG:~0,1%"=="-" goto :cli
+:gui
+if not exist "runtime\venv\Scripts\pythonw.exe" goto :broken
+start "Photo Select AI" "runtime\venv\Scripts\pythonw.exe" -m app.gui_launch %*
+if errorlevel 1 goto :broken
+exit /b 0
+
+:cli
 "%PY%" -m app.main %*
+goto :launch_done
+:console_gui
+if "%~2"=="" goto :console_empty
+"%PY%" -m app.main "%~2"
+goto :launch_done
+:console_empty
+"%PY%" -m app.main
+:launch_done
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="0" exit /b 0
 

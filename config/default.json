@@ -112,6 +112,7 @@
   },
   "xmp": {
     "scheme": "bridge",
+    "reject_label": "Review",
     "bridge_red": "Select",
     "lightroom_red": "Red",
     "custom_red": "Select",
@@ -121,7 +122,14 @@
     "lightroom_yellow": "Yellow",
     "custom_yellow": "Second"
   },
+  "rejects": {
+    "face_sharpness": 0.18,
+    "eye_sharpness": 0.25,
+    "preview_sharpness": 0.045
+  },
   "runtime": {
+    "choose_best": true,
+    "mark_rejects": false,
     "cpu_workers": 2,
     "cleanup_temp_on_start": true,
     "cleanup_temp_on_exit": true,

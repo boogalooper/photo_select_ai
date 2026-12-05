@@ -1178,8 +1178,11 @@ def select_group_series(
         )
         for i in range(len(frames))
     }
-    best_defect_key = min(defect_keys.values())
-    best_tier_indices = [i for i, key in defect_keys.items() if key == best_defect_key]
+    eligible_main = [i for i, f in enumerate(frames) if not f.reject_reason]
+    if not eligible_main:
+        return GroupSeriesSelection(main=None, extras=[]), diag
+    best_defect_key = min(defect_keys[i] for i in eligible_main)
+    best_tier_indices = [i for i in eligible_main if defect_keys[i] == best_defect_key]
     use_preference = _group_preference_pool_usable(
         best_tier_indices, track_ids, portrait_matrix, config
     )
@@ -1198,7 +1201,7 @@ def select_group_series(
             use_preference,
         )
 
-    base_order = sorted(range(len(frames)), key=lambda i: base_ranks[i], reverse=True)
+    base_order = sorted(eligible_main, key=lambda i: base_ranks[i], reverse=True)
     shortlist_count = max(1, min(len(frames), int(cfg.get("camera_attention_shortlist", 5))))
 
     # Gaze may only reorder frames in the best complete suitability tier. Start
@@ -1405,13 +1408,13 @@ def select_group_series(
         red_suitability = defect_keys[best_idx]
         while len(extras) < min_extra:
             backup_candidates = [
-                idx for idx in range(len(frames))
+                idx for idx in eligible_main
                 if resource_keys[idx] not in chosen_resources and defect_keys[idx] == red_suitability
             ]
             forced_degraded = False
             if not backup_candidates:
                 remaining_candidates = [
-                    idx for idx in range(len(frames)) if resource_keys[idx] not in chosen_resources
+                    idx for idx in eligible_main if resource_keys[idx] not in chosen_resources
                 ]
                 if not remaining_candidates:
                     break

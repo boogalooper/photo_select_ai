@@ -72,6 +72,8 @@ class FrameAssessment:
     faces: list[FaceAssessment]
     technical: float
     error: Optional[str] = None
+    preview_sharpness: float | None = None
+    reject_reason: str = ""
 
     @property
     def primary_face(self) -> Optional[FaceAssessment]:
@@ -110,6 +112,7 @@ class Selection:
 @dataclass(slots=True)
 class RunStats:
     run_mode: str = "portrait"
+    rejects_marked: int = 0
     files_found: int = 0
     files_analyzed: int = 0
     candidate_series: int = 0

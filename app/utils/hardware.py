@@ -29,6 +29,7 @@ def detect_hardware() -> HardwareInfo:
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
             stderr=subprocess.DEVNULL,
             text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=3,
         ).strip()
         if output:

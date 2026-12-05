@@ -17,7 +17,8 @@ _CONFIGURED = False
 
 def _site_package_roots() -> list[Path]:
     roots: list[Path] = []
-    candidates: list[str] = []
+    from app.paths import ROOT
+    candidates: list[str] = [str(ROOT)] if "__compiled__" in globals() else []
     try:
         candidates.extend(site.getsitepackages())
     except Exception:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
 import os
 import shutil
 import subprocess
@@ -19,18 +20,30 @@ def pip_install(*args: str) -> int:
     return subprocess.call(cmd)
 
 
+def installed(name):
+    try:
+        version(name)
+        return True
+    except PackageNotFoundError:
+        return False
+
+
 def has_nvidia() -> bool:
     return shutil.which("nvidia-smi") is not None
 
 
 def install_ort() -> int:
-    # CPU/GPU ORT distributions export the same Python module. Always keep one
-    # clean runtime. For RTX 50xx/Blackwell we pin the complete CUDA 12.8
-    # runtime family instead of letting ORT extras mix whichever CUDA 12.x
-    # component versions are newest on the day of installation. cuDNN 9.24
-    # officially supports Blackwell with CUDA >=12.8.
-    subprocess.call([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime", "onnxruntime-gpu"])
-    if has_nvidia():
+    gpu = has_nvidia()
+    other = "onnxruntime" if gpu else "onnxruntime-gpu"
+    # Both distributions own the same files. Repair the active wheel after
+    # removing a conflicting distribution, even when its version is correct.
+    repair = []
+    if installed(other):
+        rc = subprocess.call([sys.executable, "-m", "pip", "uninstall", "-y", other])
+        if rc:
+            return rc
+        repair = ["--force-reinstall"]
+    if gpu:
         print("NVIDIA GPU detected. Installing pinned CUDA 12.8 runtime for ONNX Runtime 1.26.0...")
         gpu_packages = (
             "onnxruntime-gpu==1.26.0",
@@ -42,11 +55,17 @@ def install_ort() -> int:
             "nvidia-curand-cu12==10.3.9.90",
             "nvidia-cudnn-cu12==9.24.0.43",
         )
-        rc = pip_install("--no-deps", *gpu_packages)
+        rc = pip_install("--no-deps", *gpu_packages[1:])
+        if rc == 0:
+            rc = pip_install("--no-deps", *repair, gpu_packages[0])
         if rc == 0:
             return 0
         print("GPU runtime installation failed; falling back to CPU ONNX Runtime 1.26.0.")
-    return pip_install("--no-deps", "onnxruntime==1.26.0")
+        if installed("onnxruntime-gpu"):
+            rc = subprocess.call([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime-gpu"])
+            if rc:
+                return rc
+    return pip_install("--no-deps", *repair, "onnxruntime==1.26.0")
 
 
 def main() -> int:

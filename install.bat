@@ -14,7 +14,7 @@ if exist "config\ca-bundle.pem" (
 )
 
 echo ==============================================
-echo Photo Select AI - installation v0.7.8
+echo Photo Select AI - installation
 echo Private Python: CPython 3.11.16 x64 via uv
 echo System Python and winget are not used.
 echo ==============================================
@@ -111,6 +111,7 @@ if errorlevel 1 goto :pip_failed
 
 "%PY%" "app\tools\install_runtime.py"
 if errorlevel 1 goto :runtime_failed
+:verify_packages
 echo.
 echo Verifying application Python dependencies and pip consistency...
 "%PY%" "app\tools\dependency_selftest.py"
@@ -156,19 +157,14 @@ if errorlevel 2 goto :install_failed
 set "PHOTOSELECT_PIP_INSECURE_PYPI=1"
 "%PY%" "app\tools\install_runtime.py"
 if errorlevel 1 goto :install_failed
-echo.
-echo Verifying application Python dependencies and pip consistency...
-"%PY%" "app\tools\dependency_selftest.py"
-if errorlevel 1 goto :install_failed
-"%PY%" -m pip freeze --all > "runtime\installed_packages.txt"
-goto :download_models
+goto :verify_packages
 
 :download_models
 echo.
 echo Installing/verifying ALL neural models through Windows PowerShell...
-echo   - complete InsightFace buffalo_l pack ^(5 ONNX models^)
+echo   - InsightFace buffalo_l: 3 required ONNX models
 echo   - portrait preference ResNet-18 ^(Caffe model + prototxt^)
-"%POWERSHELL_EXE%" -NoProfile -ExecutionPolicy Bypass -File "app\tools\install_windows.ps1" -Action download-models -ForceModels
+"%POWERSHELL_EXE%" -NoProfile -ExecutionPolicy Bypass -File "app\tools\install_windows.ps1" -Action download-models
 if errorlevel 1 goto :install_failed
 
 echo.
@@ -213,7 +209,7 @@ if "%PHOTOSELECT_PIP_INSECURE_PYPI%"=="1" (
   echo Python package downloads used normal TLS certificate verification.
 )
 echo PowerShell model downloads used the Windows certificate store.
-echo Complete InsightFace buffalo_l archive is SHA-256 verified and all 5 ONNX models are validated on CPU.
+echo Complete InsightFace buffalo_l archive is SHA-256 verified and the 3 required ONNX models are validated on CPU.
 echo Public portrait-preference model source is pinned to an immutable upstream commit and validated with OpenCV DNN.
 echo Its SHA-256 values are recorded in the model manifest; runtime can fall back safely if FBP is later unavailable.
 echo Old MediaPipe package/model remnants were removed.

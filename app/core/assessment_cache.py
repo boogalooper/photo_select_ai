@@ -40,7 +40,7 @@ def signature(analyzer, edge, half):
             packages[package] = version(package)
         except PackageNotFoundError:
             pass
-    payload = [1, mode, edge, half, analyzer.backend_name, config["analysis"],
+    payload = [2, mode, edge, half, analyzer.backend_name, config["analysis"],
                geometry, preference, packages, models]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -73,13 +73,13 @@ class AssessmentCache:
             row = self.db.execute("SELECT data FROM frames WHERE profile=? AND path=? AND stamp=?",
                                   (profile, str(photo.path), key)).fetchone()
             if row:
-                technical, records = json.loads(zlib.decompress(row[0]))
+                technical, sharpness, records = json.loads(zlib.decompress(row[0]))
                 faces = []
                 for item in records:
                     item["bbox"] = tuple(item["bbox"])
                     item["center"] = tuple(item["center"])
                     faces.append(FaceAssessment(**item))
-                return FrameAssessment(photo, faces, technical)
+                return FrameAssessment(photo, faces, technical, preview_sharpness=sharpness)
         except sqlite3.Error as exc:
             self.disable(exc)
         except (TypeError, ValueError, KeyError, zlib.error):
@@ -91,7 +91,7 @@ class AssessmentCache:
             return
         records = [{f.name: getattr(face, f.name) for f in fields(face)} for face in frame.faces]
         try:
-            data = zlib.compress(json.dumps([frame.technical, records], allow_nan=False).encode(), 1)
+            data = zlib.compress(json.dumps([frame.technical, frame.preview_sharpness, records], allow_nan=False).encode(), 1)
             self.db.execute("INSERT OR REPLACE INTO frames VALUES (?,?,?,?)",
                             (profile, str(frame.photo.path), key, data))
         except sqlite3.Error as exc:

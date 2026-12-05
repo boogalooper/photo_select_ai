@@ -464,7 +464,8 @@ class InsightFaceAnalyzer:
         faces.sort(key=lambda f: f.size_fraction, reverse=True)
         if self.max_faces > 0:
             faces = faces[: self.max_faces]
-        return FrameAssessment(photo=photo, faces=faces, technical=frame_technical)
+        return FrameAssessment(photo=photo, faces=faces, technical=frame_technical,
+                               preview_sharpness=sharpness_score(rgb) if not faces else None)
 
 
 

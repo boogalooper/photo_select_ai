@@ -103,6 +103,9 @@ def setup_logging() -> logging.Logger:
     file_handler.setFormatter(fmt)
     logger.addHandler(file_handler)
 
+    if sys.stderr is None:
+        return logger
+
     stream = logging.StreamHandler(sys.stderr)
     stream.setFormatter(ConsoleFormatter(use_color=_enable_windows_ansi(stream.stream)))
     logger.addHandler(stream)

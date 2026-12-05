@@ -22,21 +22,10 @@ PREFERENCE_DIR = MODEL_ROOT / "portrait_preference"
 PERSONAL_PREFERENCE_DIR = MODEL_ROOT / "personal_preference"
 MANIFEST_PATH = MODEL_ROOT / "model_manifest.json"
 
-# install.bat deliberately downloads and validates the complete official pack.
-INSTALL_BUFFALO_MODELS: dict[str, tuple[int, int, int, int]] = {
+BUFFALO_MODELS = {
     "det_10g.onnx": (1, 3, 640, 640),
     "w600k_r50.onnx": (1, 3, 112, 112),
     "2d106det.onnx": (1, 3, 192, 192),
-    "1k3d68.onnx": (1, 3, 192, 192),
-    "genderage.onnx": (1, 3, 96, 96),
-}
-
-# Normal application runtime uses only detection, ArcFace recognition and
-# 2d106 landmarks. Missing unused buffalo_l extras must not force an internet
-# recovery or prevent an otherwise valid offline launch.
-RUNTIME_BUFFALO_MODELS: dict[str, tuple[int, int, int, int]] = {
-    name: INSTALL_BUFFALO_MODELS[name]
-    for name in ("det_10g.onnx", "w600k_r50.onnx", "2d106det.onnx")
 }
 PREFERENCE_FILES = ("beauty_resnet.caffemodel", "beauty_resnet.prototxt")
 
@@ -80,7 +69,7 @@ def _sha256(path: Path) -> str:
 
 
 def _model_files_for_manifest() -> list[Path]:
-    files = [p for p in INSIGHTFACE_PACK.glob("*.onnx") if p.is_file()]
+    files = [INSIGHTFACE_PACK / name for name in BUFFALO_MODELS]
     files += [PREFERENCE_DIR / name for name in PREFERENCE_FILES if (PREFERENCE_DIR / name).is_file()]
     source_integrity = PREFERENCE_DIR / "source_integrity.json"
     if source_integrity.is_file():
@@ -212,14 +201,14 @@ def _optional_personal_preference_validation() -> None:
 
 
 def full_install_validation(write_manifest: bool) -> int:
-    required = _paths_for(INSTALL_BUFFALO_MODELS, include_preference=True)
+    required = _paths_for(BUFFALO_MODELS, include_preference=True)
     ok, message = _basic_file_check(required)
     if not ok:
         print("MODEL CHECK FAILED:", message)
         return 2
     try:
         from insightface.app import FaceAnalysis  # noqa: F401
-        _run_onnx_cpu_models(INSTALL_BUFFALO_MODELS)
+        _run_onnx_cpu_models(BUFFALO_MODELS)
         _run_preference_cpu_model()
         _optional_personal_preference_validation()
     except Exception as exc:
@@ -232,14 +221,14 @@ def full_install_validation(write_manifest: bool) -> int:
 
 
 def runtime_full_validation(write_manifest: bool) -> int:
-    required = _paths_for(RUNTIME_BUFFALO_MODELS, include_preference=False)
+    required = _paths_for(BUFFALO_MODELS, include_preference=False)
     ok, message = _basic_file_check(required)
     if not ok:
         print("RUNTIME MODEL CHECK FAILED:", message)
         return 2
     try:
         from insightface.app import FaceAnalysis  # noqa: F401
-        _run_onnx_cpu_models(RUNTIME_BUFFALO_MODELS)
+        _run_onnx_cpu_models(BUFFALO_MODELS)
     except Exception as exc:
         print("RUNTIME MODEL CHECK FAILED:", type(exc).__name__ + ":", exc)
         return 3
@@ -252,7 +241,7 @@ def runtime_full_validation(write_manifest: bool) -> int:
 
 
 def files_only_validation(runtime: bool) -> int:
-    models = RUNTIME_BUFFALO_MODELS if runtime else INSTALL_BUFFALO_MODELS
+    models = BUFFALO_MODELS
     include_preference = not runtime
     required = _paths_for(models, include_preference=include_preference)
     ok, message = _basic_file_check(required)
