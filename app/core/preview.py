@@ -44,8 +44,13 @@ _JPEG_HEADER_SCAN_BYTES = 512 * 1024
 
 
 def _resize_rgb(image: Image.Image, long_edge: int) -> np.ndarray:
-    image = _timed("orientation", ImageOps.exif_transpose, image)
-    image = _timed("rgb", image.convert, "RGB")
+    # All callers own a temporary image and close it immediately after this call.
+    # Avoid copying full-resolution RGB pixels for no-op transpose/convert.
+    orientation = _timed("orientation", image.getexif).get(274, 1)
+    if orientation != 1:
+        image = _timed("orientation", ImageOps.exif_transpose, image)
+    if image.mode != "RGB":
+        image = _timed("rgb", image.convert, "RGB")
     if max(image.size) > long_edge:
         _timed("resize", image.thumbnail, (long_edge, long_edge), Image.Resampling.LANCZOS)
     return _timed("rgb", np.asarray, image, dtype=np.uint8)
