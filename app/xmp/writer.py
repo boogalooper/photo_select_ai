@@ -107,8 +107,7 @@ class XmpWriter:
 
         self.reject = reject_label_value(config)
         if config.get("runtime", {}).get("mark_rejects") and (
-                not self.reject or self.reject in (*self._red_labels, *self._yellow_labels,
-                                                    xmp.get("custom_red"), xmp.get("custom_yellow"))):
+                not self.reject or self.reject in (*self._red_labels, *self._yellow_labels)):
             raise ValueError("Для брака нужно отдельное непустое название метки")
 
     def has_other_label(self, photo):
@@ -272,6 +271,16 @@ class XmpWriter:
 
         path = photo.path.with_suffix(".xmp")
         self._write_sidecar(path, label)
+        if ext in _EMBEDDED_TIFF_XMP_EXTENSIONS and self.existing_label_policy == "update":
+            # A longer label may not fit the fixed embedded packet. Only
+            # remove obsolete active labels after its sidecar has succeeded.
+            runtime = self.config.get("runtime", {})
+            stale = self._red_labels + self._yellow_labels if runtime.get("choose_best", True) else ()
+            if runtime.get("mark_rejects", False):
+                stale += (self.reject,)
+            for previous in stale:
+                if previous != label and self._clear_fixed_embedded_label(photo.path, previous, "tiff"):
+                    break
         return path
 
     def _write_sidecar(self, path: Path, label: str) -> None:
@@ -291,7 +300,9 @@ class XmpWriter:
 
         existing_payload = _find_standard_xmp_payload(data)
         if existing_payload is not None:
-            packet, _changed = _mutate_xmp_label_bytes(existing_payload, set_value=label)
+            packet, changed = _mutate_xmp_label_bytes(existing_payload, set_value=label)
+            if not changed:
+                return
         else:
             packet = _new_xmp_packet(label)
         replacement_segment = _jpeg_xmp_segment(packet, path)

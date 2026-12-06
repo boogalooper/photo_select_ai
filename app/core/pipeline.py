@@ -189,7 +189,6 @@ class AnalysisPipeline:
             stats.labels_preserved_selected += len(protected_keys)
             self.message(f"Сохранение меток: выбранных ресурсов с существующей меткой={len(protected_keys)}")
         self._check_cancelled()  # last cancellation point before metadata writes
-        total = max(1, len(resource_keys))
         metadata_error_keys: set[str] = set()
         self.message(
             f"Финальная запись: ресурсов={len(resources)}, выбранных={len(plan)}; "
@@ -198,7 +197,38 @@ class AnalysisPipeline:
 
         self.message("Обновление меток для выбранных действий." if policy == "update"
                      else "Существующие метки сохраняются; новые записываются только на кадрах без метки.")
-        cleanup_keys = resource_keys if policy == "update" else []
+        selected_keys = [key for key in resource_keys if key in plan]
+        selected_total = max(1, len(selected_keys))
+        for completed, key in enumerate(selected_keys, start=1):
+            physical = sorted(
+                resources[key],
+                key=lambda photo: (
+                    photo.extension.lower() in {".jpg", ".jpeg"},
+                    str(photo.path).casefold(),
+                ),
+            )
+            role = plan[key]
+            for photo in physical:
+                try:
+                    destination = writer.write(photo, role)
+                    self._count_metadata_write(stats, photo, destination)
+                except Exception as exc:
+                    metadata_error_keys.add(key)
+                    self.log.error(
+                        "Final metadata write failed for %s (%s): %s",
+                        photo.path, role, exc, exc_info=(type(exc), exc, exc.__traceback__),
+                    )
+            self.progress(
+                99.0 + 0.45 * completed / selected_total,
+                f"Финальная запись: новый план {completed}/{len(selected_keys)}",
+            )
+
+        # A selected XMP label is replaced directly. Never erase the previous
+        # plan in advance or clean unrelated files after a failed write.
+        cleanup_keys = [key for key in resource_keys if key not in plan] if (
+            policy == "update" and not metadata_error_keys
+        ) else []
+        total = max(1, len(cleanup_keys))
         for completed, key in enumerate(cleanup_keys, start=1):
             physical = sorted(
                 resources[key],
@@ -224,34 +254,8 @@ class AnalysisPipeline:
             if resource_cleared:
                 stats.labels_cleared_before_run += 1
             self.progress(
-                99.0 + 0.45 * completed / total,
-                f"Финальная запись: очистка {completed}/{len(resource_keys)}",
-            )
-
-        selected_keys = [key for key in resource_keys if key in plan]
-        selected_total = max(1, len(selected_keys))
-        for completed, key in enumerate(selected_keys, start=1):
-            physical = sorted(
-                resources[key],
-                key=lambda photo: (
-                    photo.extension.lower() in {".jpg", ".jpeg"},
-                    str(photo.path).casefold(),
-                ),
-            )
-            role = plan[key]
-            for photo in physical:
-                try:
-                    destination = writer.write(photo, role)
-                    self._count_metadata_write(stats, photo, destination)
-                except Exception as exc:
-                    metadata_error_keys.add(key)
-                    self.log.error(
-                        "Final metadata write failed for %s (%s): %s",
-                        photo.path, role, exc, exc_info=(type(exc), exc, exc.__traceback__),
-                    )
-            self.progress(
-                99.45 + 0.45 * completed / selected_total,
-                f"Финальная запись: новый план {completed}/{len(selected_keys)}",
+                99.45 + 0.45 * completed / total,
+                f"Финальная запись: очистка {completed}/{len(cleanup_keys)}",
             )
 
         stats.metadata_errors += len(metadata_error_keys)
@@ -430,8 +434,8 @@ class AnalysisPipeline:
         analyzers: list = []
         backend_name = ""
         for worker_no in range(1, requested + 1):
-            self._check_cancelled()
             try:
+                self._check_cancelled()
                 analyzer, backend = create_face_analyzer(
                     config,
                     message=self.message if worker_no == 1 else None,
@@ -442,11 +446,15 @@ class AnalysisPipeline:
                     self.message(f"{label}: дополнительная CUDA-сессия недоступна, продолжаю с {len(analyzers)} сессиями.")
                     break
                 analyzers.append(analyzer)
+                self._check_cancelled()
                 if not backend_name:
                     backend_name = backend
                     self._gpu_backend_active = gpu_active
                     if not gpu_active:
                         break
+            except CancelledError:
+                self._close_analyzer_pool(analyzers)
+                raise
             except Exception as exc:
                 if not analyzers:
                     raise
@@ -497,11 +505,14 @@ class AnalysisPipeline:
                     yield payload, frame, None
                 else:
                     pending.append((payload, photo))
-                    keys[payload] = key
+                    keys[payload] = (photo.path, key)
             for payload, frame, error in self._analyze_uncached(pending, analyzers, long_edge, fallback_half):
                 if error is None and frame is not None and all(a.backend_name == backend for a in analyzers):
+                    expected_path, original_key = keys[payload]
+                    if frame.photo.path != expected_path:
+                        raise AnalysisIncompleteError("Результат анализа относится к другому файлу. Метки не изменялись.")
                     key = input_key(frame.photo.path, self._pair_preview_fallbacks.get(frame.photo.path))
-                    if key == keys[payload]:
+                    if key == original_key:
                         cache.write(profile, frame, key)
                 yield payload, frame, error
         finally:
@@ -521,6 +532,8 @@ class AnalysisPipeline:
                     continue
                 try:
                     frame = analyzers[0].analyze(photo, rgb)
+                except CancelledError:
+                    raise
                 except Exception as exc:
                     yield payload, None, exc
                 else:
@@ -614,6 +627,7 @@ class AnalysisPipeline:
                 scan_max_filename_gap = int(self.config["series"]["max_filename_gap"])
                 scan_max_gap_seconds = float(self.config["series"]["max_gap_seconds"])
             self.message(f"Быстрый индекс: файловые данные + selective EXIF, потоков EXIF до {scan_workers}.")
+            writer = XmpWriter(self.config)
             loading = startup.submit(self._create_analyzer_pool, self.config, "Основной анализ")
             photos = scan_photos(
                 folder,
@@ -644,6 +658,7 @@ class AnalysisPipeline:
                 f"RAW+JPEG пар свернуто={scan_report.paired_jpeg_skipped}, "
                 f"пропущено из-за ошибок={scan_report.files_skipped}"
             )
+            self._check_cancelled()
             if not photos:
                 self.message("Поддерживаемые фотографии не найдены.")
                 return stats, []
@@ -653,7 +668,6 @@ class AnalysisPipeline:
             candidates = build_candidate_series(photos, self.config)
             stats.candidate_series = len(candidates)
             self.message(f"Найдено файлов: {len(photos)}, предварительных временных блоков: {len(candidates)}")
-            writer = XmpWriter(self.config)
             portrait_repeat_mode = str(
                 self.config.get("portrait", {}).get("repeat_pose_mode", "off")
             ).lower() == "best_red_pose_yellow"
@@ -701,8 +715,12 @@ class AnalysisPipeline:
                 ):
                     self._check_cancelled()
                     photo = candidates[candidate_no - 1].photos[photo_idx]
-                    if error is not None or assessment is None:
-                        exc = error or RuntimeError("Unknown analysis error")
+                    if all_candidate_assessments[candidate_no - 1][photo_idx] is not None or (
+                        assessment is not None and assessment.photo.path != photo.path
+                    ):
+                        raise AnalysisIncompleteError("Нарушен порядок результатов анализа. Метки не изменялись.")
+                    if error is not None or assessment is None or assessment.error:
+                        exc = error or RuntimeError(getattr(assessment, "error", None) or "Unknown analysis error")
                         stats.analysis_errors += 1
                         self.log.error("Failed to analyze %s: %s", photo.path, exc)
                         assessment = FrameAssessment(photo=photo, faces=[], technical=0.0, error=str(exc))
@@ -716,10 +734,10 @@ class AnalysisPipeline:
                     analysis_end = 55.0 if self.mode == "group" else 78.0
                     pct = 8.0 + (analysis_end - 8.0) * processed_files / len(photos)
                     self.progress(pct, f"Анализ лиц: {photo.path.name} | блок {candidate_no}/{len(candidates)}")
-                all_candidate_assessments = [
-                    [frame for frame in candidate_frames if frame is not None]
-                    for candidate_frames in all_candidate_assessments
-                ]
+                if processed_files != len(analysis_jobs) or any(
+                    frame is None for block in all_candidate_assessments for frame in block
+                ):
+                    raise AnalysisIncompleteError("Получены не все результаты анализа. Метки не изменялись.")
                 if not stats.analysis_errors:
                     self._recover_missing(all_candidate_assessments, analyzers[0], long_edge, fallback_half, stats)
             finally:
@@ -817,6 +835,7 @@ class AnalysisPipeline:
                         key = self._metadata_resource_key(photo)
                         if key in rejected and writer.has_other_label(photo):
                             protected.add(key)
+                stats.labels_preserved_selected += len(protected)
                 for key in rejected:
                     if key not in protected:
                         metadata_plan.setdefault(key, "reject")
@@ -851,17 +870,18 @@ class AnalysisPipeline:
                 finally:
                     temp_path.unlink(missing_ok=True)
                 self.message(f"Отмечено как брак: {stats.rejects_marked}. Отчёт: {target}")
-            self.message(f"Запись результатов: {perf_counter()-write_start:.2f} с. Всего: {perf_counter()-started:.2f} с.")
+            write_elapsed = perf_counter() - write_start
         finally:
             startup.shutdown(wait=True, cancel_futures=True)
             if loading is not None and not loading.cancelled() and loading.exception() is None:
                 self._close_analyzer_pool(loading.result()[0])
             self._active_stats = None
-            note = trim_cache(ROOT / "runtime" / "cache", self.config["runtime"].get("cache_limit_mb", 1024))
+            note = None if self.cancel_event.is_set() else trim_cache(ROOT / "runtime" / "cache", self.config["runtime"].get("cache_limit_mb", 1024))
             if note:
                 self.message(note)
             if self.config["runtime"].get("cleanup_temp_on_exit", True):
                 cleanup_temp()
+        self.message(f"Запись результатов: {write_elapsed:.2f} с. Всего: {perf_counter()-started:.2f} с.")
         self.progress(100.0, "Готово")
         return stats, selections
 
@@ -1326,6 +1346,8 @@ class AnalysisPipeline:
                     max_workers=min(secondary_workers, max(1, shortlist)),
                 )
                 self.message(f"Проверка взгляда: {attention_backend}")
+            except CancelledError:
+                raise
             except Exception as exc:
                 self.log.exception("Could not start camera-attention analyzer; continuing without gaze")
                 self.message(f"Проверка взгляда недоступна ({exc}). Продолжаю без критерия взгляда.")
@@ -1358,6 +1380,8 @@ class AnalysisPipeline:
                     max_workers=min(secondary_workers, max(1, shortlist)),
                 )
                 self.log.info("GPU MEMORY RECYCLE DONE | backend=%s", attention_backend)
+            except CancelledError:
+                raise
             except Exception as exc:
                 self.log.exception("Could not recreate camera-attention analyzer after VRAM recycle")
                 self.message(

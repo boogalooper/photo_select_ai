@@ -381,7 +381,10 @@ class MainWindow(tk.Tk):
         self.hardware_var = tk.StringVar(value="Определение оборудования...")
         self._last_gui_progress = 0.0
 
+        self._closing = False
         self._build()
+        self._last_numbers = {id(v): v.get() for v in vars(self).values()
+                              if isinstance(v, (tk.IntVar, tk.DoubleVar))}
         self.series_algorithm_var.trace_add("write", lambda *_: self._apply_context_states())
         self.portrait_boundary_guard_var.trace_add("write", lambda *_: self._apply_context_states())
         self.repeat_pose_mode_var.trace_add("write", lambda *_: self._apply_context_states())
@@ -831,8 +834,8 @@ class MainWindow(tk.Tk):
         self._combo_row(
             tab, row, "Существующие метки:", self.label_policy_var,
             tuple(LABEL_POLICIES.values()),
-            "Обновлять метки действий — удалить метки включённых действий и записать результаты; "
-            "на выбранных кадрах другие метки могут быть заменены. Сохранять существующие — "
+            "Обновлять метки действий — записать результат, затем удалить старые метки включённых действий с остальных кадров. "
+            "На выбранных кадрах другие метки могут быть заменены. Сохранять существующие — "
             "не удалять и не заменять никакие цветовые метки; новые ставятся только на кадры без метки. "
             "Рейтинг, ключевые слова и настройки обработки не очищаются.",
         )
@@ -1537,6 +1540,11 @@ class MainWindow(tk.Tk):
                     self.repeat_pose_center_shift_var, self.repeat_pose_scale_change_var,
                 ))
 
+        if self.mode_var.get() != "group":
+            inactive_vars.add(id(self.group_min_people_var))
+        if self.mode_var.get() != "group" or not self.group_find_candidates_var.get():
+            inactive_vars.update((id(self.group_min_extra_var), id(self.group_max_extra_var)))
+        self._inactive_numbers = inactive_vars
         for var, label, minimum, maximum in self._numeric_specs:
             if id(var) in inactive_vars:
                 continue
@@ -1614,81 +1622,92 @@ class MainWindow(tk.Tk):
     def _label_policy_code(self) -> str:
         return next(key for key, label in LABEL_POLICIES.items() if label == self.label_policy_var.get())
 
+    def _number(self, var):
+        try:
+            value = var.get()
+        except (tk.TclError, ValueError, TypeError):
+            if id(var) not in self._inactive_numbers or id(var) not in self._last_numbers:
+                raise
+            return self._last_numbers[id(var)]
+        if id(var) not in self._inactive_numbers:
+            self._last_numbers[id(var)] = value
+        return value
+
     def _current_config(self) -> dict:
         # The group head-turn limit is independently configurable.
         group_rules = {
-            "max_head_turn_deg": float(self.group_head_turn_var.get()),
-            "min_people": int(self.group_min_people_var.get()),
+            "max_head_turn_deg": float(self._number(self.group_head_turn_var)),
+            "min_people": int(self._number(self.group_min_people_var)),
             "find_headswap_candidates": bool(self.group_find_candidates_var.get()),
-            "max_extra_candidates": int(self.group_max_extra_var.get()),
-            "min_extra_candidates": int(self.group_min_extra_var.get()),
-            "track_det_thresh": float(self.group_det_thresh_var.get()),
-            "min_track_face_fraction": float(self.group_min_face_pct_var.get()) / 100.0,
+            "max_extra_candidates": int(self._number(self.group_max_extra_var)),
+            "min_extra_candidates": int(self._number(self.group_min_extra_var)),
+            "track_det_thresh": float(self._number(self.group_det_thresh_var)),
+            "min_track_face_fraction": float(self._number(self.group_min_face_pct_var)) / 100.0,
             "camera_attention_enabled": bool(self.group_camera_attention_var.get()),
-            "camera_attention_shortlist": int(self.group_camera_attention_shortlist_var.get()),
-            "camera_attention_preview_long_edge": int(self.group_camera_attention_preview_var.get()),
-            "camera_attention_det_size": int(self.group_camera_attention_det_size_var.get()),
-            "camera_attention_min_eye_px": float(self.group_camera_attention_min_eye_px_var.get()),
+            "camera_attention_shortlist": int(self._number(self.group_camera_attention_shortlist_var)),
+            "camera_attention_preview_long_edge": int(self._number(self.group_camera_attention_preview_var)),
+            "camera_attention_det_size": int(self._number(self.group_camera_attention_det_size_var)),
+            "camera_attention_min_eye_px": float(self._number(self.group_camera_attention_min_eye_px_var)),
         }
         return merged_config(
             self.base_config,
             {
                 "series": {
-                    "max_gap_seconds": float(self.gap_var.get()),
-                    "max_filename_gap": int(self.name_gap_var.get()),
-                    "min_frames": int(self.min_frames_var.get()),
+                    "max_gap_seconds": float(self._number(self.gap_var)),
+                    "max_filename_gap": int(self._number(self.name_gap_var)),
+                    "min_frames": int(self._number(self.min_frames_var)),
                     "portrait_algorithm": self.series_algorithm_var.get(),
-                    "portrait_same_person_similarity": float(self.sequential_similarity_var.get()),
-                    "portrait_break_confirm_frames": int(self.sequential_confirm_frames_var.get()),
-                    "portrait_dbscan_distance": float(self.dbscan_distance_var.get()),
-                    "portrait_dbscan_min_samples": int(self.dbscan_min_samples_var.get()),
-                    "portrait_segment_merge_distance": float(self.segment_merge_distance_var.get()),
-                    "portrait_min_confirmed_frames": int(self.min_confirmed_frames_var.get()),
-                    "portrait_confirm_det_thresh": float(self.confirm_det_thresh_var.get()),
-                    "portrait_confirm_min_face_fraction": float(self.confirm_face_min_pct_var.get()) / 100.0,
-                    "portrait_cross_block_merge_seconds": float(self.cross_merge_seconds_var.get()),
-                    "portrait_cross_block_merge_distance": float(self.cross_merge_distance_var.get()),
-                    "portrait_no_face_tolerance": int(self.no_face_tolerance_var.get()),
+                    "portrait_same_person_similarity": float(self._number(self.sequential_similarity_var)),
+                    "portrait_break_confirm_frames": int(self._number(self.sequential_confirm_frames_var)),
+                    "portrait_dbscan_distance": float(self._number(self.dbscan_distance_var)),
+                    "portrait_dbscan_min_samples": int(self._number(self.dbscan_min_samples_var)),
+                    "portrait_segment_merge_distance": float(self._number(self.segment_merge_distance_var)),
+                    "portrait_min_confirmed_frames": int(self._number(self.min_confirmed_frames_var)),
+                    "portrait_confirm_det_thresh": float(self._number(self.confirm_det_thresh_var)),
+                    "portrait_confirm_min_face_fraction": float(self._number(self.confirm_face_min_pct_var)) / 100.0,
+                    "portrait_cross_block_merge_seconds": float(self._number(self.cross_merge_seconds_var)),
+                    "portrait_cross_block_merge_distance": float(self._number(self.cross_merge_distance_var)),
+                    "portrait_no_face_tolerance": int(self._number(self.no_face_tolerance_var)),
                     "portrait_boundary_guard_enabled": bool(self.portrait_boundary_guard_var.get()),
-                    "portrait_boundary_guard_window": int(self.portrait_boundary_guard_window_var.get()),
-                    "portrait_boundary_guard_min_evidence": int(self.portrait_boundary_guard_min_evidence_var.get()),
-                    "portrait_boundary_guard_min_centroid_distance": float(self.portrait_boundary_guard_distance_var.get()),
-                    "portrait_boundary_guard_min_identity_margin": float(self.portrait_boundary_guard_margin_var.get()),
+                    "portrait_boundary_guard_window": int(self._number(self.portrait_boundary_guard_window_var)),
+                    "portrait_boundary_guard_min_evidence": int(self._number(self.portrait_boundary_guard_min_evidence_var)),
+                    "portrait_boundary_guard_min_centroid_distance": float(self._number(self.portrait_boundary_guard_distance_var)),
+                    "portrait_boundary_guard_min_identity_margin": float(self._number(self.portrait_boundary_guard_margin_var)),
                 },
                 "analysis": {
                     "insightface_provider": self.provider_var.get() if self._gpu_controls_active() else "cpu",
                     "insightface_cuda_conv_algo": self.cuda_algo_var.get(),
                     "insightface_cuda_fallback_cpu": bool(self.cuda_fallback_var.get()),
-                    "insightface_det_thresh": float(self.det_thresh_var.get()),
-                    "insightface_det_size_portrait": int(self.det_size_portrait_var.get()),
-                    "face_min_fraction": float(self.face_min_pct_var.get()) / 100.0,
-                    "insightface_det_size_group": int(self.group_det_size_var.get()),
-                    "insightface_det_thresh_group": float(self.group_det_thresh_var.get()),
-                    "eye_open_threshold": float(self.eye_threshold_var.get()),
+                    "insightface_det_thresh": float(self._number(self.det_thresh_var)),
+                    "insightface_det_size_portrait": int(self._number(self.det_size_portrait_var)),
+                    "face_min_fraction": float(self._number(self.face_min_pct_var)) / 100.0,
+                    "insightface_det_size_group": int(self._number(self.group_det_size_var)),
+                    "insightface_det_thresh_group": float(self._number(self.group_det_thresh_var)),
+                    "eye_open_threshold": float(self._number(self.eye_threshold_var)),
                     "portrait_preference_model": self._portrait_preference_model_code(),
                 },
                 "portrait": {
                     "repeat_pose_mode": self._repeat_pose_mode_code(),
-                    "repeat_pose_max_series_gap": int(self.repeat_pose_max_series_gap_var.get()),
-                    "repeat_pose_max_seconds": float(self.repeat_pose_max_seconds_var.get()),
-                    "repeat_pose_min_evidence": int(self.repeat_pose_min_evidence_var.get()),
-                    "repeat_pose_profile_frames": max(5, int(self.repeat_pose_min_evidence_var.get())),
-                    "repeat_pose_max_centroid_distance": float(self.repeat_pose_distance_var.get()),
-                    "repeat_pose_min_pair_similarity": float(self.repeat_pose_pair_similarity_var.get()),
-                    "repeat_pose_min_vote_fraction": float(self.repeat_pose_vote_fraction_var.get()),
-                    "repeat_pose_min_cohesion": float(self.repeat_pose_cohesion_var.get()),
-                    "repeat_pose_min_margin": float(self.repeat_pose_margin_var.get()),
-                    "repeat_pose_max_yellows": int(self.repeat_pose_max_yellows_var.get()),
-                    "repeat_pose_min_pose_frames": int(self.repeat_pose_min_pose_frames_var.get()),
-                    "repeat_pose_min_head_confidence": float(self.repeat_pose_min_head_conf_var.get()),
-                    "repeat_pose_min_yaw_delta_deg": float(self.repeat_pose_yaw_delta_var.get()),
-                    "repeat_pose_min_pitch_delta_deg": float(self.repeat_pose_pitch_delta_var.get()),
-                    "repeat_pose_min_center_shift": float(self.repeat_pose_center_shift_var.get()),
-                    "repeat_pose_min_scale_change": float(self.repeat_pose_scale_change_var.get()),
+                    "repeat_pose_max_series_gap": int(self._number(self.repeat_pose_max_series_gap_var)),
+                    "repeat_pose_max_seconds": float(self._number(self.repeat_pose_max_seconds_var)),
+                    "repeat_pose_min_evidence": int(self._number(self.repeat_pose_min_evidence_var)),
+                    "repeat_pose_profile_frames": max(5, int(self._number(self.repeat_pose_min_evidence_var))),
+                    "repeat_pose_max_centroid_distance": float(self._number(self.repeat_pose_distance_var)),
+                    "repeat_pose_min_pair_similarity": float(self._number(self.repeat_pose_pair_similarity_var)),
+                    "repeat_pose_min_vote_fraction": float(self._number(self.repeat_pose_vote_fraction_var)),
+                    "repeat_pose_min_cohesion": float(self._number(self.repeat_pose_cohesion_var)),
+                    "repeat_pose_min_margin": float(self._number(self.repeat_pose_margin_var)),
+                    "repeat_pose_max_yellows": int(self._number(self.repeat_pose_max_yellows_var)),
+                    "repeat_pose_min_pose_frames": int(self._number(self.repeat_pose_min_pose_frames_var)),
+                    "repeat_pose_min_head_confidence": float(self._number(self.repeat_pose_min_head_conf_var)),
+                    "repeat_pose_min_yaw_delta_deg": float(self._number(self.repeat_pose_yaw_delta_var)),
+                    "repeat_pose_min_pitch_delta_deg": float(self._number(self.repeat_pose_pitch_delta_var)),
+                    "repeat_pose_min_center_shift": float(self._number(self.repeat_pose_center_shift_var)),
+                    "repeat_pose_min_scale_change": float(self._number(self.repeat_pose_scale_change_var)),
                 },
                 "preview": {
-                    "portrait_long_edge": int(self.preview_var.get()),
-                    "group_long_edge": int(self.group_preview_var.get()),
+                    "portrait_long_edge": int(self._number(self.preview_var)),
+                    "group_long_edge": int(self._number(self.group_preview_var)),
                 },
                 "group": group_rules,
                 "rejects": self._reject_config(),
@@ -1703,7 +1722,7 @@ class MainWindow(tk.Tk):
                     "mode": self.mode_var.get(),
                     "choose_best": self.choose_var.get(), "mark_rejects": self.reject_var.get(),
                     "cache_limit_mb": CACHE_LIMITS[self.cache_limit_var.get()],
-                    "cpu_workers": int(self.cpu_workers_var.get()),
+                    "cpu_workers": int(self._number(self.cpu_workers_var)),
                     "parallel_face_analysis": self._gpu_controls_active() and bool(self.parallel_face_analysis_var.get()),
                     "parallel_face_workers": self._gpu_number("parallel_face_workers", self.parallel_face_workers_var, int),
                     "gpu_memory_safe_mode": self._gpu_controls_active() and bool(self.gpu_memory_safe_mode_var.get()),
@@ -1715,7 +1734,7 @@ class MainWindow(tk.Tk):
         )
 
     def _start(self):
-        if self.worker and self.worker.is_alive():
+        if self.worker is not None or self._closing:
             return
         folder = Path(self.folder_var.get().strip().strip('"'))
         if not folder.is_dir():
@@ -1724,8 +1743,15 @@ class MainWindow(tk.Tk):
         if not self._folder_is_valid:
             messagebox.showerror("Photo Select AI", "В выбранной папке не найдены поддерживаемые RAW/JPG/TIF/PSD файлы.")
             self._schedule_folder_validation(); return
-        if not self._validate_settings():
+        try:
+            if not self._validate_settings():
+                return
+            cfg = self._current_config()
+        except (tk.TclError, ValueError, TypeError, KeyError) as exc:
+            messagebox.showerror("Настройки", f"Проверьте значения параметров.\n{exc}", parent=self)
             return
+        self._job_rejects = cfg["runtime"]["mark_rejects"]
+        self._job_choose = cfg["runtime"]["choose_best"]
         self.progress_var.set(0)
         self.progress_text_var.set("0.0%")
         self._last_gui_progress = 0.0
@@ -1743,7 +1769,7 @@ class MainWindow(tk.Tk):
         mode_name = "групповой" if self.mode_var.get() == "group" else "портретный"
         if self.mode_var.get() == "group":
             profile_text = (
-                f"YELLOW минимум/максимум: {self.group_min_extra_var.get()}/{self.group_max_extra_var.get()}\n"
+                f"YELLOW минимум/максимум: {cfg['group']['min_extra_candidates']}/{cfg['group']['max_extra_candidates']}\n"
                 f"Взгляд в камеру: {'вкл' if self.group_camera_attention_var.get() else 'выкл'}\n"
             )
         else:
@@ -1753,7 +1779,6 @@ class MainWindow(tk.Tk):
                 f"Проверка пропущенных границ: {'вкл' if self.portrait_boundary_guard_var.get() else 'выкл'}\n"
                 f"Профиль параметров серий: {self.series_profile_var.get()}\n"
             )
-        cfg = self._current_config()
         perf = cfg["runtime"]
         self._append(
             f"\n=== Новый {mode_name} анализ ===\n"
@@ -1766,7 +1791,7 @@ class MainWindow(tk.Tk):
             f"Защита VRAM: {'вкл — ' + format(perf['gpu_session_mem_limit_gb'], 'g') + ' ГБ/сессию, secondary ≤' + str(perf['group_secondary_face_workers']) if perf['gpu_memory_safe_mode'] else 'выкл'}\n"
         )
         self._save_current_ui_state()
-        self.worker = threading.Thread(target=self._worker, args=(folder, cfg), daemon=True)
+        self.worker = threading.Thread(target=self._worker, args=(folder, cfg), daemon=False)
         self.worker.start()
 
     def _worker(self, folder: Path, cfg: dict):
@@ -1857,8 +1882,9 @@ class MainWindow(tk.Tk):
                             )
                         else:
                             self.status_var.set(f"Готово: выбрано {stats.portrait_selected} портретов")
-                    if self.reject_var.get():
-                        self.status_var.set(self.status_var.get() + f" | Брак: {stats.rejects_marked}")
+                    if self._job_rejects:
+                        prefix = self.status_var.get() + " | " if self._job_choose else "Готово: "
+                        self.status_var.set(prefix + f"Брак: {stats.rejects_marked}")
                     if stats.labels_preserved_selected:
                         self.status_var.set(self.status_var.get() + f" | Метки сохранены: {stats.labels_preserved_selected}")
                 elif kind == "cancelled":
@@ -1896,7 +1922,7 @@ class MainWindow(tk.Tk):
             self._apply_start_state()
 
     def _apply_start_state(self, force_disabled: bool = False):
-        running = bool(self.worker and self.worker.is_alive())
+        running = self.worker is not None or self._closing
         enabled = self._folder_is_valid and not running and not force_disabled
         if hasattr(self, "start_btn"):
             self.start_btn.configure(state="normal" if enabled else "disabled")
@@ -2122,13 +2148,23 @@ class MainWindow(tk.Tk):
             self.state_data = state
 
     def _on_close(self):
-        # Persist the current UI values independently from shutdown.  _start()
-        # also saves them, so saving must never cancel a run or destroy the GUI.
-        try:
-            self._save_current_ui_state()
-        finally:
-            self.cancel_event.set()
-            self.destroy()
+        if self._closing:
+            return
+        self._closing = True
+        self.cancel_event.set()
+        self._save_current_ui_state()
+        self._finish_close()
+
+    def _finish_close(self):
+        # The worker ignores cancellation once metadata writes have started.
+        # Leave Tk running until it has released the files and sent its result.
+        if self.worker is not None:
+            self.start_btn.configure(state="disabled")
+            self.cancel_btn.configure(state="disabled")
+            self.status_var.set("Завершение работы. Ожидание закрытия файлов…")
+            self.after(150, self._finish_close)
+            return
+        self.destroy()
 
 
 def _mapping_close(current: dict[str, object], profile: dict[str, object], tol: float = 1e-6) -> bool:

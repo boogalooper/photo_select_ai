@@ -138,6 +138,33 @@ class ExistingLabelPolicyTests(unittest.TestCase):
                 self.apply(pipe, writer, [photo], [(photo, 'red')])
         self.assertFalse(photo.path.with_suffix('.xmp').exists())
 
+    def test_failure_keeps_previous_labels(self):
+        pipe, writer = self.pipeline('update')
+        first, second = self.photo('IMG_1.nef'), self.photo('IMG_2.nef')
+        sides = [self.side(first, 'Second'), self.side(second, 'Select')]
+        original = [f.read_bytes() for f in sides]
+        with patch.object(writer, "write", side_effect=PermissionError("locked")), self.assertLogs("photo_select_ai", "ERROR"):
+            with self.assertRaises(AnalysisIncompleteError):
+                self.apply(pipe, writer, [first, second], [(first, "red")])
+        self.assertEqual([f.read_bytes() for f in sides], original)
+
+    def test_successful_update_cleans_only_remaining_photos(self):
+        pipe, writer = self.pipeline('update')
+        first, second = self.photo('IMG_1.nef'), self.photo('IMG_2.nef')
+        a, b = self.side(first, 'Second'), self.side(second, 'Select')
+        self.apply(pipe, writer, [first, second], [(first, "red")])
+        self.assertIn('xmp:Label="Select"', a.read_text())
+        self.assertNotIn('xmp:Label=', b.read_text())
+        self.assertIn('xmp:Rating="5"', b.read_text())
+
+    def test_inactive_custom_name_does_not_block_bridge(self):
+        pipe, _ = self.pipeline('update')
+        pipe.config["xmp"].update(scheme="bridge", custom_red="Review")
+        self.assertEqual(XmpWriter(pipe.config).reject, "Review")
+        pipe.config["xmp"].update(scheme="custom", reject_label="Review")
+        with self.assertRaises(ValueError):
+            XmpWriter(pipe.config)
+
     def test_invalid_policy_is_rejected(self):
         with self.assertRaises(ValueError):
             self.pipeline('invalid')
