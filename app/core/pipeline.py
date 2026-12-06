@@ -6,10 +6,11 @@ import tempfile
 from app.analysis.rejects import assess_block, reject_settings
 import gc
 import logging
-import queue
+from contextlib import ExitStack
+from time import perf_counter
 import threading
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from typing import Callable
@@ -29,7 +30,8 @@ from app.analysis.scoring import select_portrait, sort_portrait_selections
 from app.core.models import FrameAssessment, RunStats, Selection
 from app.paths import ROOT
 from app.core.assessment_cache import AssessmentCache, input_key, signature
-from app.core.preview import load_preview
+from app.core.preview import load_preview, preview_timings
+from queue import SimpleQueue, Empty
 from app.core.scanner import ScanReport, scan_photos
 from app.core.series import (
     build_candidate_series,
@@ -65,6 +67,9 @@ class AnalysisPipeline:
         self.mode = str(config.get("runtime", {}).get("mode", "portrait")).lower()
         self._pair_preview_fallbacks: dict[Path, Path] = {}
         self._preview_source_lock = threading.Lock()
+        self._preview_seconds = 0.0
+        self._stage_times = {}
+        self._ready_wait = self._worker_wait = self._dispatch_wait = 0.0
         self._active_stats: RunStats | None = None
         self._gpu_backend_active: bool | None = None
 
@@ -276,6 +281,9 @@ class AnalysisPipeline:
                 stats.raw_preview_demosaic += 1
 
     def _load_preview_with_pair_fallback(self, path: Path, long_edge: int, fallback_half: bool):
+        started = perf_counter()
+        stages = {}
+        token = preview_timings.set(stages)
         try:
             return load_preview(
                 path, long_edge, fallback_half, source_callback=self._record_preview_source
@@ -289,63 +297,70 @@ class AnalysisPipeline:
                 path.name, fallback.name,
             )
             return load_preview(fallback, long_edge, fallback_half)
+        finally:
+            preview_timings.reset(token)
+            elapsed = perf_counter() - started
+            with self._preview_source_lock:
+                self._preview_seconds += elapsed
+                for name, seconds in stages.items():
+                    self._stage_times[name] = self._stage_times.get(name, 0.0) + seconds
 
     def _iter_loaded_previews(self, jobs, long_edge: int, fallback_half: bool):
-        """Yield ``(payload, rgb, error)`` in input order with bounded prefetch.
-
-        At most ``cpu_workers`` decoded previews can be resident ahead of the
-        analyzer, which prevents the 3200/4800 px group modes from consuming
-        unbounded RAM.  A decode failure is returned as an item-level error so
-        the rest of the shoot continues exactly like the old serial loop.
-        """
-        jobs = list(jobs)
-        workers = min(self._preview_workers(), max(1, len(jobs)))
-        if workers <= 1 or len(jobs) <= 1:
-            for payload, path in jobs:
-                self._check_cancelled()
-                try:
-                    yield payload, self._load_preview_with_pair_fallback(path, long_edge, fallback_half), None
-                except Exception as exc:
-                    yield payload, None, exc
+        """Emit ready previews first. Payload carries the original series and frame index."""
+        workers = min(self._preview_workers(), len(jobs))
+        if not workers:
             return
-
-        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="photo-preview")
-        pending = deque()
+        ready = SimpleQueue()
+        pending = {}
         iterator = iter(jobs)
+        # Limit queued work and decoded images, including on large group photos.
+        depth = min(len(jobs), workers + max(1, workers // 2))
+        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="photo-preview")
 
-        def submit_one(job) -> None:
+        def load(path, queued):
+            delay = perf_counter() - queued
+            with self._preview_source_lock:
+                self._dispatch_wait += delay
+            self._check_cancelled()
+            return self._load_preview_with_pair_fallback(path, long_edge, fallback_half)
+
+        def submit_one():
+            self._check_cancelled()
+            job = next(iterator, None)
+            if job is None:
+                return
             payload, path = job
-            pending.append((payload, path, executor.submit(self._load_preview_with_pair_fallback, path, long_edge, fallback_half)))
+            future = executor.submit(load, path, perf_counter())
+            pending[future] = payload
+            future.add_done_callback(ready.put)
 
         try:
-            for _ in range(workers):
-                try:
-                    submit_one(next(iterator))
-                except StopIteration:
-                    break
-
+            for _ in range(depth):
+                submit_one()
             while pending:
                 self._check_cancelled()
-                payload, _path, future = pending.popleft()
+                start = perf_counter()
                 try:
-                    rgb = future.result()
-                    error = None
+                    future = ready.get(timeout=0.1)
+                except Empty:
+                    continue
+                finally:
+                    self._ready_wait += perf_counter() - start
+                payload = pending.pop(future)
+                try:
+                    rgb, error = future.result(), None
+                except CancelledError:
+                    raise
                 except Exception as exc:
-                    rgb = None
-                    error = exc
-
-                # Keep the pipeline full before handing the current preview to
-                # the GPU. While inference runs, this future decodes the next.
-                try:
-                    submit_one(next(iterator))
-                except StopIteration:
-                    pass
+                    rgb, error = None, exc
+                del future
+                submit_one()
                 yield payload, rgb, error
+                del rgb, error
         finally:
-            for _payload, _path, future in pending:
+            for future in pending:
                 future.cancel()
             executor.shutdown(wait=True, cancel_futures=True)
-
 
     def _parallel_face_workers(self) -> int:
         """Number of independent InsightFace analyzers requested by the user."""
@@ -478,6 +493,7 @@ class AnalysisPipeline:
                 frame = cache.read(profile, photo, key)
                 if frame is not None and all(a.backend_name == backend for a in analyzers):
                     hits += 1
+                    self._cache_hits = hits
                     yield payload, frame, None
                 else:
                     pending.append((payload, photo))
@@ -493,67 +509,83 @@ class AnalysisPipeline:
             self.log.info("FRAME CACHE | hits=%d | scheduled=%d", hits, len(pending))
 
     def _analyze_uncached(self, jobs, analyzers, long_edge, fallback_half):
-        """Yield ``(payload, assessment, error)`` as frames finish.
-
-        With one analyzer this keeps the bounded CPU preview prefetch path.
-        With two or more analyzers, each task decodes one image and borrows one
-        dedicated analyzer from a queue.  No analyzer instance is ever used
-        concurrently by multiple tasks.
-        """
-        jobs = list(jobs)
-        if not jobs:
+        """Bound in-flight images and keep each model on a single worker."""
+        inputs = [((payload, photo), photo.path) for payload, photo in jobs]
+        if not inputs:
             return
-        if len(analyzers) <= 1:
-            analyzer = analyzers[0]
-            for packed, rgb, load_error in self._iter_loaded_previews(
-                [((payload, photo), photo.path) for payload, photo in jobs], long_edge, fallback_half
-            ):
-                self._check_cancelled()
-                payload, photo = packed
-                if load_error is not None:
-                    yield payload, None, load_error
+        previews = self._iter_loaded_previews(inputs, long_edge, fallback_half)
+        if not self._gpu_backend_active:
+            for (payload, photo), rgb, error in previews:
+                if error is not None:
+                    yield payload, None, error
                     continue
                 try:
-                    yield payload, analyzer.analyze(photo, rgb), None
+                    frame = analyzers[0].analyze(photo, rgb)
                 except Exception as exc:
                     yield payload, None, exc
+                else:
+                    yield payload, frame, None
             return
 
-        analyzer_queue: queue.Queue = queue.Queue()
-        for analyzer in analyzers:
-            analyzer_queue.put(analyzer)
-
-        def work(payload, photo):
+        def detect(analyzer, rgb):
             self._check_cancelled()
-            analyzer = analyzer_queue.get()
+            return analyzer.detect_faces(rgb)
+
+        def finish(analyzer, photo, rgb, detection):
+            faces = detection.result()
+            self._check_cancelled()
+            return analyzer.finish_faces(photo, rgb, faces)
+
+        def collect(payload, future):
+            self._check_cancelled()
             try:
-                rgb = self._load_preview_with_pair_fallback(photo.path, long_edge, fallback_half)
-                self._check_cancelled()
-                return payload, analyzer.analyze(photo, rgb), None
+                start = perf_counter()
+                try:
+                    return payload, future.result(), None
+                finally:
+                    self._worker_wait += perf_counter() - start
             except CancelledError:
                 raise
             except Exception as exc:
                 return payload, None, exc
-            finally:
-                analyzer_queue.put(analyzer)
 
-        executor = ThreadPoolExecutor(max_workers=len(analyzers), thread_name_prefix="face-analysis")
-        futures = [executor.submit(work, payload, photo) for payload, photo in jobs]
-        try:
-            for future in as_completed(futures):
+        # One detector and one CPU scorer per session. The CPU scorer consumes
+        # the previous image while the detector processes the next one.
+        with ExitStack() as stack:
+            stack.callback(previews.close)
+            lanes = []
+            for analyzer in analyzers:
+                gpu = stack.enter_context(ThreadPoolExecutor(1, thread_name_prefix="detect"))
+                cpu = stack.enter_context(ThreadPoolExecutor(1, thread_name_prefix="score"))
+                lanes.append((analyzer, gpu, cpu))
+            pending = deque()
+            for index, ((payload, photo), rgb, error) in enumerate(previews):
                 self._check_cancelled()
-                yield future.result()
-        finally:
-            for future in futures:
-                future.cancel()
-            executor.shutdown(wait=True, cancel_futures=True)
+                if error is not None:
+                    yield payload, None, error
+                    continue
+                analyzer, gpu, cpu = lanes[index % len(lanes)]
+                detection = gpu.submit(detect, analyzer, rgb)
+                pending.append((payload, cpu.submit(finish, analyzer, photo, rgb, detection)))
+                if len(pending) >= 2 * len(lanes):
+                    yield collect(*pending.popleft())
+            while pending:
+                yield collect(*pending.popleft())
 
     def run(self, folder: Path) -> tuple[RunStats, list[Selection]]:
         reject_limits = reject_settings(self.config.get("rejects")) if self.config["runtime"].get("mark_rejects", False) else None
         stats = RunStats(run_mode=self.mode)
         selections: list[Selection] = []
+        self._cache_hits = 0
+        self.processed_count = 0
         self._active_stats = stats
         self._gpu_backend_active = None
+        self._preview_seconds = 0.0
+        self._stage_times = {}
+        self._ready_wait = self._worker_wait = self._dispatch_wait = 0.0
+        started = perf_counter()
+        startup = ThreadPoolExecutor(1, thread_name_prefix="model-start")
+        loading = None
         if self.config["runtime"].get("cleanup_temp_on_start", True):
             cleanup_temp()
 
@@ -581,6 +613,7 @@ class AnalysisPipeline:
                 scan_max_filename_gap = int(self.config["series"]["max_filename_gap"])
                 scan_max_gap_seconds = float(self.config["series"]["max_gap_seconds"])
             self.message(f"Быстрый индекс: файловые данные + selective EXIF, потоков EXIF до {scan_workers}.")
+            loading = startup.submit(self._create_analyzer_pool, self.config, "Основной анализ")
             photos = scan_photos(
                 folder,
                 self.config["scan"]["extensions"],
@@ -633,7 +666,12 @@ class AnalysisPipeline:
             else:
                 self.message(f"XMP: лучший портрет RED='{writer.red}'")
 
-            analyzers, backend_name = self._create_analyzer_pool(self.config, "Основной анализ")
+            scanned = perf_counter()
+            analyzers, backend_name = loading.result()
+            loading = None
+            analysis_start = perf_counter()
+            self.message(f"Сканирование и подготовка: {scanned-started:.2f} с. "
+                         f"Ожидание моделей после сканирования: {analysis_start-scanned:.2f} с.")
             self.message(f"Распознавание лиц: {backend_name}")
             processed_files = 0
             long_edge = int(self.config["preview"]["group_long_edge" if self.mode == "group" else "portrait_long_edge"])
@@ -672,6 +710,7 @@ class AnalysisPipeline:
                     all_candidate_assessments[candidate_no - 1][photo_idx] = assessment
                     processed_files += 1
                     stats.files_analyzed = processed_files
+                    self.processed_count = processed_files
                     analysis_end = 55.0 if self.mode == "group" else 78.0
                     pct = 8.0 + (analysis_end - 8.0) * processed_files / len(photos)
                     self.progress(pct, f"Анализ лиц: {photo.path.name} | блок {candidate_no}/{len(candidates)}")
@@ -689,6 +728,24 @@ class AnalysisPipeline:
                     self._gpu_backend_active = _provider_has_gpu(analyzers[0].providers)
                 self._close_analyzer_pool(analyzers)
 
+            main_end = perf_counter()
+            preference = sum(getattr(a, "preference_seconds", 0.0) for a in analyzers)
+            detection = sum(getattr(a, "detection_seconds", 0.0) for a in analyzers)
+            self.message(f"Основной анализ: {main_end-analysis_start:.2f} с. "
+                         f"Суммарно по потокам: превью {self._preview_seconds:.2f} с, "
+                         f"InsightFace {detection:.2f} с, оценка лиц {preference:.2f} с.")
+            t = self._stage_times
+            self.message(
+                f"Подготовка превью (сумма по потокам): открытие RAW {t.get('open_raw', 0):.2f} с, "
+                f"извлечение превью {t.get('extract', 0):.2f} с, JPEG {t.get('jpeg', 0):.2f} с, "
+                f"ориентация {t.get('orientation', 0):.2f} с, масштабирование {t.get('resize', 0):.2f} с, "
+                f"RGB и массив {t.get('rgb', 0):.2f} с, поиск встроенного JPEG {t.get('scan', 0):.2f} с, "
+                f"проявка RAW {t.get('demosaic', 0):.2f} с, открытие обычных файлов {t.get('open_image', 0):.2f} с.")
+            self.message(
+                f"Очередь превью: потоков до {self._preview_workers()}, ожидание готовых кадров {self._ready_wait:.2f} с, "
+                f"ожидание результатов анализа (GPU-режим) {self._worker_wait:.2f} с, "
+                f"ожидание потока загрузки (сумма по заданиям) {self._dispatch_wait:.2f} с.")
+            self.message(f"Кэш анализа: попаданий {self._cache_hits}, без кэша {processed_files-self._cache_hits}.")
             if stats.analysis_errors:
                 self.log.error(
                     "Primary analysis finished with %d error(s); metadata commit is blocked and XMP remains unchanged",
@@ -713,11 +770,14 @@ class AnalysisPipeline:
                     assess_block(stabilize_group_frame_order(block) if self.mode == "group" else block,
                                  self.mode, self._check_cancelled, reject_limits)
                     rejected.update((self._metadata_resource_key(f.photo), f) for f in block if f.reject_reason)
+            selection_start = perf_counter()
+            self.message(f"Проверка брака: {selection_start-main_end:.2f} с.")
             if choose and self.mode == "group":
                 self._run_group_mode(all_candidate_assessments, writer, stats, selections)
             elif choose:
                 self._run_portrait_mode(all_candidate_assessments, writer, stats, selections)
 
+            self.message(f"Разделение серий и отбор: {perf_counter()-selection_start:.2f} с.")
             # Never replace a previous RED/YELLOW plan with an empty or known
             # incomplete plan. A successful analysis run is a selection task,
             # not a hidden "clear all labels" command. This also protects a
@@ -762,6 +822,7 @@ class AnalysisPipeline:
                     "Внутренняя ошибка: итоговый план RED/YELLOW пуст. Метки не изменялись."
                 )
             self.message(f"План меток: логических ресурсов выбрано={len(metadata_plan)}")
+            write_start = perf_counter()
             self._apply_metadata_changes(
                 metadata_photos, writer, selections, stats, metadata_plan
             )
@@ -787,7 +848,11 @@ class AnalysisPipeline:
                 finally:
                     temp_path.unlink(missing_ok=True)
                 self.message(f"Отмечено как брак: {stats.rejects_marked}. Отчёт: {target}")
+            self.message(f"Запись результатов: {perf_counter()-write_start:.2f} с. Всего: {perf_counter()-started:.2f} с.")
         finally:
+            startup.shutdown(wait=True, cancel_futures=True)
+            if loading is not None and not loading.cancelled() and loading.exception() is None:
+                self._close_analyzer_pool(loading.result()[0])
             self._active_stats = None
             if self.config["runtime"].get("cleanup_temp_on_exit", True):
                 cleanup_temp()
@@ -1295,6 +1360,7 @@ class AnalysisPipeline:
                 )
                 attention_enabled = False
 
+        gaze_seconds = 0.0
         total_weight = max(1, sum(max(1, len(frames)) for frames in group_like))
         completed_weight = 0
         try:
@@ -1324,9 +1390,10 @@ class AnalysisPipeline:
 
                 stats.series_processed += 1
                 stats.group_series += 1
+                prepared = {}
                 result, diag = select_group_series(
                     frames, self.config, progress=preliminary_progress,
-                    diagnostic_log=not attention_enabled,
+                    prepared=prepared, shortlist_only=attention_enabled, diagnostic_log=not attention_enabled,
                 )
 
                 if attention_enabled and result.main is not None:
@@ -1347,14 +1414,16 @@ class AnalysisPipeline:
                             batch_start = gaze_start + (gaze_end - gaze_start) * len(attempted) / progress_denominator
                             attempted.update(pending)
                             batch_end = gaze_start + (gaze_end - gaze_start) * len(attempted) / progress_denominator
+                            gaze_start_time = perf_counter()
                             attention_frames.update(
                                 self._analyze_group_attention_shortlist(
                                     frames, pending, gaze_analyzers,
                                     group_idx, len(group_like), batch_start, batch_end,
                                 )
                             )
+                            gaze_seconds += perf_counter() - gaze_start_time
                             result, diag = select_group_series(
-                                frames, self.config, progress=None,
+                                frames, self.config, progress=None, prepared=prepared, shortlist_only=True,
                                 attention_frames=attention_frames, diagnostic_log=False,
                             )
                     if attention_frames:
@@ -1364,13 +1433,13 @@ class AnalysisPipeline:
                             self.progress(pct, f"Группа {_idx}/{len(group_like)}: {detail}")
                         result, diag = select_group_series(
                             frames, self.config, progress=final_progress,
-                            attention_frames=attention_frames, diagnostic_log=True,
+                            attention_frames=attention_frames, diagnostic_log=True, prepared=prepared,
                         )
                     else:
                         # Preliminary pass suppressed frame logs because gaze was
                         # expected. If gaze failed, emit one normal diagnostic pass.
                         result, diag = select_group_series(
-                            frames, self.config, progress=None, diagnostic_log=True,
+                            frames, self.config, progress=None, diagnostic_log=True, prepared=prepared,
                         )
                 stats.group_tracks_confirmed += diag.confirmed_tracks
                 stats.group_eye_problems += diag.eye_problems
@@ -1422,6 +1491,7 @@ class AnalysisPipeline:
         finally:
             self._close_analyzer_pool(attention_analyzers)
 
+        self.message(f"Из времени отбора на повторный анализ взгляда: {gaze_seconds:.2f} с.")
         self.progress(99.0, "Завершение группового анализа...")
 
     @staticmethod

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 import logging
 import math
@@ -1135,10 +1136,16 @@ def select_group_series(
     *,
     attention_frames: dict[int, FrameAssessment] | None = None,
     diagnostic_log: bool = True,
+    prepared: dict | None = None,
+    shortlist_only: bool = False,
 ) -> tuple[GroupSeriesSelection, GroupDiagnostics]:
-    tracks, diag = build_person_tracks(
-        frames, config, progress=progress, log_roster=False
-    )
+    # The caller owns one cache per physical group, including its gaze retries.
+    if prepared is None:
+        prepared = {}
+    if "roster" not in prepared:
+        prepared["roster"] = build_person_tracks(frames, config, progress=progress, log_roster=False)
+    tracks, initial_diag = prepared["roster"]
+    diag = deepcopy(initial_diag)
 
     log = logging.getLogger("photo_select_ai")
     if diagnostic_log:
@@ -1154,54 +1161,63 @@ def select_group_series(
     track_ids = [t.track_id for t in tracks]
     if progress:
         progress(0.62, "оценка лиц каждого ребёнка")
-    matrix = _frame_track_matrix(frames, tracks, config)
-    face_matrix = _frame_track_faces(frames, tracks)
-    portrait_matrix = _portrait_preference_matrix(frames, tracks, config)
-    eye_problem_limits, eye_candidate_limits = _adaptive_eye_limits(tracks, config)
-    frame_scores: list[float] = []
-    total_frames = max(1, len(frames))
-    for i in range(len(frames)):
-        frame_scores.append(
-            _group_frame_score(i, track_ids, matrix, face_matrix, frames, config, eye_problem_limits)
-        )
-        if progress:
-            progress(0.62 + 0.20 * (i + 1) / total_frames, f"оценка кадров {i + 1}/{len(frames)}")
-    base_scores: dict[int, float] = {}
-    base_ranks: dict[int, tuple] = {}
+    if "ranking" not in prepared:
+        matrix = _frame_track_matrix(frames, tracks, config)
+        face_matrix = _frame_track_faces(frames, tracks)
+        portrait_matrix = _portrait_preference_matrix(frames, tracks, config)
+        eye_problem_limits, eye_candidate_limits = _adaptive_eye_limits(tracks, config)
+        frame_scores: list[float] = []
+        total_frames = max(1, len(frames))
+        for i in range(len(frames)):
+            frame_scores.append(
+                _group_frame_score(i, track_ids, matrix, face_matrix, frames, config, eye_problem_limits)
+            )
+            if progress:
+                progress(0.62 + 0.20 * (i + 1) / total_frames, f"оценка кадров {i + 1}/{len(frames)}")
+        base_scores: dict[int, float] = {}
+        base_ranks: dict[int, tuple] = {}
 
-    # Determine FBP mode once for the entire best suitability tier. This avoids
-    # the old mixed-FBP case where crossing a per-frame coverage threshold could
-    # outweigh the actual attractiveness result.
-    defect_keys = {
-        i: _group_frame_defect_key(
-            i, track_ids, face_matrix, frames, config, eye_problem_limits
-        )
-        for i in range(len(frames))
-    }
-    eligible_main = [i for i, f in enumerate(frames) if not f.reject_reason]
-    if not eligible_main:
-        return GroupSeriesSelection(main=None, extras=[]), diag
-    best_defect_key = min(defect_keys[i] for i in eligible_main)
-    best_tier_indices = [i for i in eligible_main if defect_keys[i] == best_defect_key]
-    use_preference = _group_preference_pool_usable(
-        best_tier_indices, track_ids, portrait_matrix, config
-    )
-
-    for i in range(len(frames)):
-        base_scores[i], base_ranks[i] = _base_main_rank_data(
-            i,
-            track_ids,
-            matrix,
-            face_matrix,
-            portrait_matrix,
-            frame_scores,
-            frames,
-            config,
-            eye_problem_limits,
-            use_preference,
+        # Determine FBP mode once for the entire best suitability tier. This avoids
+        # the old mixed-FBP case where crossing a per-frame coverage threshold could
+        # outweigh the actual attractiveness result.
+        defect_keys = {
+            i: _group_frame_defect_key(
+                i, track_ids, face_matrix, frames, config, eye_problem_limits
+            )
+            for i in range(len(frames))
+        }
+        eligible_main = [i for i, f in enumerate(frames) if not f.reject_reason]
+        if not eligible_main:
+            return GroupSeriesSelection(main=None, extras=[]), diag
+        best_defect_key = min(defect_keys[i] for i in eligible_main)
+        best_tier_indices = [i for i in eligible_main if defect_keys[i] == best_defect_key]
+        use_preference = _group_preference_pool_usable(
+            best_tier_indices, track_ids, portrait_matrix, config
         )
 
-    base_order = sorted(eligible_main, key=lambda i: base_ranks[i], reverse=True)
+        for i in range(len(frames)):
+            base_scores[i], base_ranks[i] = _base_main_rank_data(
+                i,
+                track_ids,
+                matrix,
+                face_matrix,
+                portrait_matrix,
+                frame_scores,
+                frames,
+                config,
+                eye_problem_limits,
+                use_preference,
+            )
+
+        base_order = sorted(eligible_main, key=lambda i: base_ranks[i], reverse=True)
+        prepared["ranking"] = (
+            matrix, face_matrix, portrait_matrix, eye_problem_limits, eye_candidate_limits,
+            frame_scores, base_scores, base_ranks, eligible_main, base_order, defect_keys,
+            best_defect_key, use_preference,
+        )
+    (matrix, face_matrix, portrait_matrix, eye_problem_limits, eye_candidate_limits,
+     frame_scores, base_scores, base_ranks, eligible_main, base_order, defect_keys,
+     best_defect_key, use_preference) = prepared["ranking"]
     shortlist_count = max(1, min(len(frames), int(cfg.get("camera_attention_shortlist", 5))))
 
     # Gaze may only reorder frames in the best complete suitability tier. Start
@@ -1341,7 +1357,7 @@ def select_group_series(
     )
 
     extras: list[Selection] = []
-    if bool(cfg.get("find_headswap_candidates", True)):
+    if not shortlist_only and bool(cfg.get("find_headswap_candidates", True)):
         max_extra = max(0, min(5, int(cfg.get("max_extra_candidates", 3))))
         remaining = dict(problems)
         # Match the final metadata plan's resource identity, including case.

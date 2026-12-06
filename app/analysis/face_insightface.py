@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+from time import perf_counter
 import logging
 import warnings
 from pathlib import Path
@@ -292,27 +293,29 @@ class InsightFaceAnalyzer:
         gc.collect()
 
     def analyze(self, photo: PhotoFile, rgb: np.ndarray, *, origin=(0, 0), full_shape=None) -> FrameAssessment:
+        return self._analyze_once(photo, rgb, origin, full_shape)
+
+    def detect_faces(self, rgb):
+        started = perf_counter()
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         try:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    message=r"`estimate` is deprecated.*",
-                    category=FutureWarning,
-                    module=r"insightface\.utils\.face_align",
-                )
-                return self._analyze_once(photo, rgb, origin, full_shape)
+            return self._detect(bgr)
         except Exception as exc:
-            if self._should_fallback_cpu(exc):
-                self._fallback_to_cpu(exc)
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore",
-                        message=r"`estimate` is deprecated.*",
-                        category=FutureWarning,
-                        module=r"insightface\.utils\.face_align",
-                    )
-                    return self._analyze_once(photo, rgb, origin, full_shape)
-            raise
+            if not self._should_fallback_cpu(exc):
+                raise
+            self._fallback_to_cpu(exc)
+            return self._detect(bgr)
+        finally:
+            self.detection_seconds = getattr(self, "detection_seconds", 0.0) + perf_counter() - started
+
+    def _detect(self, bgr):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r"`estimate` is deprecated.*",
+                                    category=FutureWarning, module=r"insightface\.utils\.face_align")
+            try:
+                return self.app.get(bgr, max_num=0)
+            except TypeError:
+                return self.app.get(bgr)
 
     def _should_fallback_cpu(self, exc: Exception) -> bool:
         if not self._cpu_fallback_allowed or self._cpu_fallback_used:
@@ -333,15 +336,11 @@ class InsightFaceAnalyzer:
         self._activate("cpu")
 
     def _analyze_once(self, photo: PhotoFile, rgb: np.ndarray, origin=(0, 0), full_shape=None) -> FrameAssessment:
+        return self.finish_faces(photo, rgb, self.detect_faces(rgb), origin, full_shape)
+
+    def finish_faces(self, photo, rgb, detected, origin=(0, 0), full_shape=None):
         h, w = rgb.shape[:2]
         frame_technical = technical_quality(rgb)
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-
-        try:
-            detected = self.app.get(bgr, max_num=0)
-        except TypeError:  # API compatibility
-            detected = self.app.get(bgr)
-
         if self.mode == "group":
             min_fraction = float(
                 self.config.get("group", {}).get(
@@ -370,9 +369,11 @@ class InsightFaceAnalyzer:
         if self.portrait_preference is not None and prepared:
             # Personal ONNX supports a dynamic batch axis. Score all faces in
             # the frame together so combined mode adds little Python/ORT overhead.
+            started = perf_counter()
             preference_rows = self.portrait_preference.score_many(
                 rgb, [bbox for _face, bbox, _fraction in prepared]
             )
+            self.preference_seconds = getattr(self, "preference_seconds", 0.0) + perf_counter() - started
         else:
             preference_rows = [None] * len(prepared)
 

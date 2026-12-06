@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from time import monotonic
 import logging
 import queue
 import threading
@@ -136,6 +137,16 @@ def _normalize_preference_model_label(value: object, personal_available: bool) -
     if code in {"personal", "combined"} and not personal_available:
         code = "public"
     return PREFERENCE_MODEL_CODES.get(code, PREFERENCE_MODEL_CODES["public"])
+
+PORTRAIT_MODE_HELP = 'Обычный выбор даёт один лучший кадр каждой серии. В режиме разных поз программа связывает близкие серии одного человека, отмечает лучший кадр красным, а удачные дубли с заметно отличающейся позой — жёлтым. Метод разделения серий выбирается отдельно.'
+PROFILE_HELP = '«Сбалансированный» подходит для обычной съёмки. «Меньше повторов» чаще объединяет соседние фрагменты одного человека. «Строже к случайным кадрам» усиливает проверку лиц в DBSCAN. «Чувствительнее к сложным лицам» помогает находить дальние и частично закрытые лица. Выбор профиля заменяет ручные параметры серий и детектора.'
+PEOPLE_HELP = 'От 2 до 80 лиц. По умолчанию 4. Укажите минимальный состав группы, включая взрослых. Для пар поставьте 2. Если значение завышено, программа может пропустить небольшую группу или кадры с плохо видимыми лицами.'
+RESERVE_HELP = 'При выборе лучших кадров программа ищет дубли, где можно взять удачное лицо для замены на основном снимке. Такие кадры отмечаются жёлтым. Поля «от» и «до» задают число дополнительных кадров на одну серию.'
+MIN_EXTRAS_HELP = 'От 0 до 5. По умолчанию 1. При 0 программа выбирает только дубли, полезные для замены лиц. При большем минимуме она добирает доступные резервные кадры, даже если на основном снимке всё хорошо. Минимум должен быть не выше максимума.'
+MAX_EXTRAS_HELP = 'От 0 до 5. По умолчанию 3. Ограничивает общее количество жёлтых меток в одной серии, включая доноров лиц. Например, при диапазоне от 0 до 2 программа выберет до двух полезных дублей. При максимуме 0 установите и минимум 0.'
+GAZE_HELP = 'Дополнительно проверяет направление взгляда у людей на лучших групповых кадрах. При прочих равных предпочтение получают кадры без явно отведённых взглядов. Если данных мало, проверка может охватить больше дублей и занять дополнительное время. Открытость глаз оценивается отдельно.'
+TURN_HELP = 'От 0 до 90°. По умолчанию 40°. Чем больше значение, тем больший поворот в сторону или наклон вверх и вниз допускается при выборе основного кадра. 0 отключает эту проверку. Наклон к плечу не учитывается. Для метки брака углы задаются отдельно в разделе «Брак».'
+
 
 class MainWindow(tk.Tk):
     def __init__(self, config: dict, initial_folder: str | None = None):
@@ -354,6 +365,10 @@ class MainWindow(tk.Tk):
         self.series_profile_var = tk.StringVar(value=SERIES_CUSTOM)
         self.series_profile_desc_var = tk.StringVar()
 
+        self._started_at = None
+        self._processed = 0
+        self.timing_var = tk.StringVar(value="Время  00:00:00     •     Средняя скорость  — кадр/с")
+        self.cache_info = tk.StringVar()
         self.progress_var = tk.DoubleVar(value=0.0)
         self.progress_text_var = tk.StringVar(value="0.0%")
         self.status_var = tk.StringVar(value="Готово")
@@ -415,11 +430,17 @@ class MainWindow(tk.Tk):
         heading("Действия")
         for variable, caption in ((self.choose_var, "Выбирать лучшие дубли"),
                                   (self.reject_var, "Помечать брак")):
-            tk.Checkbutton(rail, text=caption, variable=variable, anchor="w",
+            action = tk.Checkbutton(rail, text=caption, variable=variable, anchor="w",
                            bg=palette, fg="white", selectcolor="#31455c",
                            activebackground=palette, activeforeground="white",
                            highlightbackground=palette, highlightcolor="#9fcaff",
-                           font=("Segoe UI", 10)).pack(fill="x", pady=2)
+                           font=("Segoe UI", 10))
+            action.pack(fill="x", pady=2)
+            ToolTip(action, (
+                "Выбирает основной кадр и, если задано, дополнительные дубли. При включённой пометке брака отбракованные кадры исключаются из выбора основного."
+                if variable is self.choose_var else
+                "Ищет дефекты по критериям раздела «Брак». Можно запускать отдельно или вместе с отбором. В группах полезный донор лица может получить жёлтую метку."
+            ))
 
         panel = ttk.Frame(root, padding=8)
         panel.grid(row=0, column=1, sticky="nsew")
@@ -457,9 +478,9 @@ class MainWindow(tk.Tk):
         portrait = ttk.Frame(quick)
         group = ttk.Frame(quick)
         self._combo_row(portrait, 0, "Выбор дублей", self.repeat_pose_mode_var,
-                        tuple(PORTRAIT_REPEAT_MODES), "Способ выбора лучших кадров в портретных сериях.")
+                        tuple(PORTRAIT_REPEAT_MODES), PORTRAIT_MODE_HELP)
         self._combo_row(portrait, 1, "Профиль серий", self.series_profile_var,
-                        tuple(SERIES_PROFILES) + (SERIES_CUSTOM,), "Параметры разделения съёмки на серии.",
+                        tuple(SERIES_PROFILES) + (SERIES_CUSTOM,), PROFILE_HELP,
                         command=self._on_series_profile_selected)
         ttk.Label(group, text="Минимум лиц").grid(row=0, column=0, sticky="w")
         ttk.Spinbox(group, from_=2, to=80, width=4, textvariable=self.group_min_people_var).grid(row=0, column=1, padx=6)
@@ -474,6 +495,14 @@ class MainWindow(tk.Tk):
         ttk.Checkbutton(group, text="Учитывать взгляд в камеру", variable=self.group_camera_attention_var).grid(
             row=1, column=0, columnspan=4, sticky="w", pady=3)
 
+        for row, column, tip in (
+            (0, 0, PEOPLE_HELP), (0, 1, PEOPLE_HELP), (0, 2, RESERVE_HELP),
+            (0, 3, MIN_EXTRAS_HELP), (0, 4, MIN_EXTRAS_HELP), (0, 5, MAX_EXTRAS_HELP), (0, 6, MAX_EXTRAS_HELP),
+            (1, 0, GAZE_HELP),
+        ):
+            for widget in group.grid_slaves(row=row, column=column):
+                ToolTip(widget, tip)
+
         def show_job_options(*_):
             for mode, frame in (("portrait", portrait), ("group", group)):
                 if self.mode_var.get() == mode:
@@ -483,12 +512,32 @@ class MainWindow(tk.Tk):
 
         self.mode_var.trace_add("write", show_job_options)
         show_job_options()
-        history_frame = ttk.LabelFrame(work, text="Ход анализа", padding=5)
+        self._measurements = []
+        self._job_mode = ""
+        history_frame = ttk.LabelFrame(work, padding=5)
+        bar = ttk.Frame(history_frame)
+        history_frame.configure(labelwidget=bar)
+        ttk.Label(bar, text="Ход анализа").pack(side="left", padx=(0, 12))
+        ttk.Button(bar, text="Копировать журнал", command=self._copy_history).pack(side="left")
+        self.copy_times = ttk.Button(bar, text="Копировать замеры", command=self._copy_times, state="disabled")
+        self.copy_times.pack(side="left", padx=4)
+        self.copy_notice = ttk.Label(bar, text="")
+        self.copy_notice.pack(side="left")
+        self._notice_timer = None
         history_frame.grid(row=4, column=0, columnspan=2, sticky="nsew")
         history_frame.columnconfigure(0, weight=1)
         history_frame.rowconfigure(0, weight=1)
         self.history = tk.Text(history_frame, wrap="word", height=5, width=30,
-                               font=("Segoe UI", 10), state="disabled", padx=8, pady=6)
+                               font=("Segoe UI", 10), state="disabled", padx=8, pady=6, exportselection=False, takefocus=True)
+        self.history.bind("<Button-1>", lambda e: self.history.focus_set(), add="+")
+        self.history.bind("<Control-KeyPress>", self._history_key)
+        self.history.bind("<<Copy>>", self._copy_selection)
+        self.history.bind("<<SelectAll>>", self._select_history)
+        self.history_menu = tk.Menu(self.history, tearoff=False)
+        self.history_menu.add_command(label="Копировать", command=self._copy_selection)
+        self.history_menu.add_command(label="Выделить всё", command=self._select_history)
+        self.history_menu.add_command(label="Копировать журнал", command=self._copy_history)
+        self.history.bind("<Button-3>", self._history_popup)
         scroll = ttk.Scrollbar(history_frame, command=self.history.yview)
         self.history.configure(yscrollcommand=scroll.set)
         self.history.grid(row=0, column=0, sticky="nsew")
@@ -530,7 +579,10 @@ class MainWindow(tk.Tk):
         ttk.Progressbar(footer, variable=self.progress_var, maximum=100).grid(
             row=1, column=0, columnspan=3, sticky="ew", pady=(6, 3))
         ttk.Label(footer, textvariable=self.progress_text_var, anchor="e").grid(row=1, column=3, sticky="e")
-        ttk.Label(footer, textvariable=self.hardware_var, wraplength=800).grid(row=2, column=0, columnspan=4, sticky="w")
+        timing = ttk.Label(footer, textvariable=self.timing_var)
+        timing.grid(row=2, column=0, columnspan=4, sticky="w")
+        ToolTip(timing, "Средняя скорость за всё время задания, включая подготовку, кадры из кэша, отбор и запись меток. Повторные проверки лиц не увеличивают число кадров.")
+        ttk.Label(footer, textvariable=self.hardware_var, wraplength=800).grid(row=3, column=0, columnspan=4, sticky="w")
 
     def _build_portrait_options(self, tab):
         tab.columnconfigure(1, weight=1)
@@ -542,7 +594,7 @@ class MainWindow(tk.Tk):
             "режим выбора:",
             self.repeat_pose_mode_var,
             tuple(PORTRAIT_REPEAT_MODES),
-            "Обычный режим ставит RED на каждую найденную серию. Режим разных поз связывает близкие серии одного ребёнка по ArcFace: один самый лучший кадр среди всех его серий получает RED, а YELLOW ставится только на лучшие кадры явно и сильно отличающихся поз. Само разделение DBSCAN/sequential не меняется.",
+            PORTRAIT_MODE_HELP,
         )
         row = self._combo_row(
             tab,
@@ -550,7 +602,7 @@ class MainWindow(tk.Tk):
             "профиль параметров серий:",
             self.series_profile_var,
             tuple(SERIES_PROFILES) + (SERIES_CUSTOM,),
-            "Рекомендуется: «Сбалансированный». «Меньше повторов» чаще склеивает соседние фрагменты одного ребёнка. «Строже к случайным кадрам» сильнее отбрасывает случайные лица. «Чувствительнее к сложным лицам» полезен для дальних, профильных и частично закрытых лиц.",
+            PROFILE_HELP,
             command=self._on_series_profile_selected,
         )
         ttk.Label(tab, textvariable=self.series_profile_desc_var, wraplength=720).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
@@ -567,20 +619,22 @@ class MainWindow(tk.Tk):
         ttk.Label(groups, text="Мин. лиц в группе:").grid(row=1, column=0, sticky="w", pady=1)
         e2 = ttk.Entry(groups, textvariable=self.group_min_people_var, width=5)
         e2.grid(row=1, column=1, sticky="w", padx=(4, 16), pady=1)
-        ToolTip(e2, "Минимум: 2\nМаксимум: 80\nРекомендуется: 4–10\nПо умолчанию: 4\n\nМинимум лиц, чтобы серия считалась групповой. Участниками могут быть и дети, и взрослые.")
+        ToolTip(e2, PEOPLE_HELP)
+        ToolTip(groups.grid_slaves(row=1, column=0)[0], PEOPLE_HELP)
         ttk.Label(groups, text="YELLOW мин/макс:").grid(row=1, column=2, sticky="w", pady=1)
         emin = ttk.Entry(groups, textvariable=self.group_min_extra_var, width=3)
         emin.grid(row=1, column=3, sticky="w", padx=(4, 2), pady=1)
         emax = ttk.Entry(groups, textvariable=self.group_max_extra_var, width=3)
         emax.grid(row=1, column=4, sticky="w", padx=(2, 0), pady=1)
-        ToolTip(emin, "Минимум: 0\nМаксимум: 5\nРекомендуется: 1\nПо умолчанию: 1\n\n0 — автоматический режим: остаются только полезные YELLOW, но не больше заданного максимума. Значение 1–5 принудительно задаёт минимум дополнительных YELLOW; если безопасных дублей не хватает, выбираются лучшие из оставшихся кадров.")
-        ToolTip(emax, "Минимум: 0\nМаксимум: 5\nРекомендуется: 3\nПо умолчанию: 3\n\nЖёсткий верхний предел числа YELLOW на групповую серию.")
+        ToolTip(groups.grid_slaves(row=1, column=2)[0], MIN_EXTRAS_HELP + "\n\n" + MAX_EXTRAS_HELP)
+        ToolTip(emin, MIN_EXTRAS_HELP)
+        ToolTip(emax, MAX_EXTRAS_HELP)
         self._yellow_option_widgets.extend([emin, emax])
         self._yellow_option_widgets.extend([w for w in groups.grid_slaves(row=1) if int(w.grid_info().get("column", 0)) >= 2])
         c1 = ttk.Checkbutton(groups, text="Искать YELLOW / резервные дубли", variable=self.group_find_candidates_var)
         c1.grid(row=2, column=0, columnspan=5, sticky="w", pady=(3, 0))
         self.group_find_candidates_check = c1
-        ToolTip(c1, "Сначала ищутся целевые YELLOW для конкретных проблем людей на RED. При минимуме выше нуля программа затем обязательно добирает лучшие доступные резервные дубли.")
+        ToolTip(c1, RESERVE_HELP)
         c2 = ttk.Checkbutton(
             groups,
             text="Учитывать взгляд в камеру — финальная проверка лучших дублей",
@@ -588,11 +642,12 @@ class MainWindow(tk.Tk):
         )
         c2.grid(row=3, column=0, columnspan=7, sticky="w", pady=(4, 0))
         self.group_camera_attention_check = c2
-        ToolTip(c2, "После проверки пригодности программа защищает кадры без явно отведённых взглядов, затем сравнивает их по выбранной модели предпочтений. Если в первой порции нет надёжного варианта, проверка автоматически расширяется. При отключении используется обычный выбор без критерия взгляда.")
+        ToolTip(c2, GAZE_HELP)
         ttk.Label(groups, text="Допустимый поворот / наклон головы, °:").grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
         head_turn = ttk.Spinbox(groups, from_=0, to=90, increment=5, textvariable=self.group_head_turn_var, width=5)
         head_turn.grid(row=4, column=3, columnspan=2, sticky="w", pady=(4, 0))
-        ToolTip(head_turn, "По умолчанию 40°. Больше — мягче проверка. Обычные повороты и наклоны в пределах порога не считаются дефектом. 0 отключает проверку поворота головы. Углы приблизительные; наклон к плечу этим параметром не ограничивается. Проверка взгляда включается отдельно.")
+        ToolTip(head_turn, TURN_HELP)
+        ToolTip(groups.grid_slaves(row=4, column=0)[0], TURN_HELP)
         self._numeric_specs.append((self.group_head_turn_var, "Допустимый поворот головы", 0.0, 90.0))
 
     def _build_reject_settings(self, tab):
@@ -640,7 +695,7 @@ class MainWindow(tk.Tk):
         row = check(sharp, row, "relative_sharpness_enabled", "Сравнивать резкость с соседними дублями",
                     "Сравнивает резкость с минимум двумя соседними дублями того же человека при сходном масштабе, положении головы и открытых глазах.", ("sharpness_enabled",))
         spin(sharp, row, "relative_sharpness_drop", "Снижение резкости, %:", 5,
-             "Резкость лица и глаз должна быть ниже медианы подходящих соседних дублей на указанную долю.",
+             "По умолчанию 40%. Лицо и глаза должны потерять больше указанной доли резкости по сравнению с типичным значением соседних дублей. Чем выше процент, тем реже срабатывает эта проверка.",
              ("sharpness_enabled", "relative_sharpness_enabled"))
 
         eyes = section("Глаза")
@@ -652,7 +707,7 @@ class MainWindow(tk.Tk):
         row = check(head, 0, "head_turn_enabled", "Сильный поворот / наклон головы", "Углы учитываются только при надёжной оценке позы.")
         for key, label in (("portrait_yaw_deg", "Поворот в портретах, °:"),
                            ("group_yaw_deg", "Поворот в группах, °:"), ("pitch_deg", "Наклон вверх / вниз, °:")):
-            row = spin(head, row, key, label, 1, "Брак при достижении указанного угла.", ("head_turn_enabled",))
+            row = spin(head, row, key, label, 1, "При надёжной оценке позы лицо считается проблемным, когда угол достигает порога в любую сторону. Чем выше значение, тем более сильный поворот или наклон допускается.", ("head_turn_enabled",))
 
         expr = section("Мимика")
         row = check(expr, 0, "expression_enabled", "Неудачное выражение лица", "Учитывает мимику и оценку выбранной модели предпочтений. Дефект подтверждается сравнением с более удачными дублями того же человека.")
@@ -669,7 +724,7 @@ class MainWindow(tk.Tk):
 
         group = section("Групповые фотографии")
         spin(group, 0, "group_defective_fraction", "Лиц с дефектами, %:", 5,
-             "Кадр считается браком, если доля лиц с дефектами достигает этого порога. Каждое лицо учитывается один раз независимо от числа дефектов.")
+             "По умолчанию 40%. Например, для 10 лиц достаточно 4 с дефектами. Каждое лицо учитывается один раз. Чем выше процент, тем больше проблемных лиц требуется для отбраковки кадра.")
         ttk.Button(tab, text="Восстановить настройки брака", command=self._reset_reject_settings).pack(anchor="w", pady=(4, 8))
 
     def _update_reject_widgets(self):
@@ -783,8 +838,8 @@ class MainWindow(tk.Tk):
         ttk.Label(
             tab,
             text=(
-                "Сначала отбраковываются закрытые глаза, нерезкость и плохое "
-                "техническое качество; поворот головы разрешён. Только после этого пригодные кадры "
+                "При отборе учитываются открытость глаз, резкость и "
+                "техническое качество. Сильный поворот может быть причиной брака при включённой проверке в разделе «Брак». Затем пригодные кадры "
                 "сравниваются по выбранной модели предпочтений. Если её оценка недостаточно надёжна, "
                 "используется встроенная оценка качества лица."
             ),
@@ -798,7 +853,7 @@ class MainWindow(tk.Tk):
         row = self._section(tab, row, "Пригодность")
         row = self._spin_row(
             tab, row, "Порог открытых глаз:", self.eye_threshold_var, 0.20, 0.85, 0.01,
-            "Рекомендуется: 0.45–0.60; по умолчанию 0.52. Больше → строже к прищуру и полузакрытым глазам. Этот порог применяется до модели предпочтений."
+            "Рекомендуется: 0.45–0.60; по умолчанию 0.52. Чем выше порог, тем строже проверка прищура при выборе дублей. Для метки брака действует отдельный порог в разделе «Брак»."
         )
         ttk.Label(
             tab,
@@ -812,6 +867,8 @@ class MainWindow(tk.Tk):
                 page.grid_remove()
         self.pages[title].grid(row=0, column=0, sticky="nsew")
         self.current_page.set(title)
+        if title == "Общие / GPU" and hasattr(self, "clear_cache_btn"):
+            self._refresh_cache()
 
     def _scrollable_settings(self, parent):
         host = ttk.Frame(parent)
@@ -915,21 +972,21 @@ class MainWindow(tk.Tk):
 
         r = row
         row = self._spin_row(tab, row, "Sequential — порог сходства личности:", self.sequential_similarity_var, 0.20, 0.80, 0.01,
-            "По умолчанию 0.42. Выше → легче считать соседние кадры одним ребёнком; слишком высокое значение может склеить похожих детей.")
+            "По умолчанию 0.42. Чем выше порог, тем больше сходства требуется для продолжения серии. Повышайте, если объединяются разные люди. Снижайте, если серия одного человека дробится.")
         self._sequential_only_widgets.extend(self._grid_row_widgets(tab, r))
         r = row
         row = self._spin_row(tab, row, "Sequential — кадров для подтверждения смены:", self.sequential_confirm_frames_var, 1, 6, 1,
-            "По умолчанию 2. Больше → устойчивее к одному плохому embedding, но граница серии подтверждается медленнее.")
+            "По умолчанию 2. Чем больше кадров подряд нужно для подтверждения смены человека, тем меньше случайных разделений и тем легче пропустить короткую серию.")
         self._sequential_only_widgets.extend(self._grid_row_widgets(tab, r))
 
         row = self._section(tab, row, "Параметры только DBSCAN")
         for label, var, lo, hi, inc, help_text in [
             ("DBSCAN distance:", self.dbscan_distance_var, 0.10, 0.60, 0.01, "Рекомендуется: 0.25–0.30; по умолчанию 0.27. Меньше → строже разделяет похожих детей, но может дробить одного."),
-            ("DBSCAN минимум кадров:", self.dbscan_min_samples_var, 1, 5, 1, "Рекомендуется: 2. Одиночная embedding не становится устойчивым кластером."),
+            ("DBSCAN минимум кадров:", self.dbscan_min_samples_var, 1, 5, 1, "По умолчанию 2. Столько похожих наблюдений, включая сам кадр, нужно для формирования плотной группы. При 1 возможны одиночные группы. Повышение уменьшает число случайных совпадений."),
             ("DBSCAN — объединение соседних фрагментов:", self.segment_merge_distance_var, 0.20, 0.50, 0.01, "По умолчанию 0.32. Более мягкий второй порог для соседних фрагментов одного ребёнка."),
-            ("DBSCAN — мин. уверенных кадров серии:", self.min_confirmed_frames_var, 1, 6, 1, "Рекомендуется: 2. Отсекает одиночные false-positive."),
-            ("DBSCAN — порог подтверждения лица:", self.confirm_det_thresh_var, 0.20, 0.90, 0.05, "Рекомендуется: 0.40–0.55; по умолчанию 0.45."),
-            ("DBSCAN — мин. площадь подтверждающего лица, %:", self.confirm_face_min_pct_var, 0.01, 2.0, 0.01, "Рекомендуется: 0.05–0.15%; по умолчанию 0.05%."),
+            ("DBSCAN — мин. уверенных кадров серии:", self.min_confirmed_frames_var, 1, 6, 1, "По умолчанию 2. Столько кадров должны пройти проверку уверенности и площади лица. Повышение отсекает случайные лица, но может исключить короткие серии."),
+            ("DBSCAN — порог подтверждения лица:", self.confirm_det_thresh_var, 0.20, 0.90, 0.05, "По умолчанию 0.45. Минимальная уверенность детектора, при которой лицо подтверждает серию. Повышайте при ложных срабатываниях, снижайте при частых пропусках лиц."),
+            ("DBSCAN — мин. площадь подтверждающего лица, %:", self.confirm_face_min_pct_var, 0.01, 2.0, 0.01, "По умолчанию 0.05% площади кадра. Более мелкие лица не подтверждают серию. Повышайте, если мешают люди на заднем плане."),
         ]:
             r = row
             row = self._spin_row(tab, row, label, var, lo, hi, inc, help_text)
@@ -981,9 +1038,9 @@ class MainWindow(tk.Tk):
         row = self._spin_row(tab, row, "Макс. пауза внутри блока, сек:", self.gap_var, 0.3, 60.0, 0.5,
             "Граница предварительного временного блока. По умолчанию 12 с.")
         row = self._spin_row(tab, row, "Макс. пропуск номера файла:", self.name_gap_var, 1, 30, 1,
-            "По умолчанию 5. Увеличьте, если часть кадров удалена.")
+            "По умолчанию 5. Это максимальная разница номеров соседних кадров. Например, 100 и 105 попадут в один блок, если позволяет время. Увеличьте, если часть снимков удалена.")
         row = self._spin_row(tab, row, "Объединение через паузу, сек:", self.cross_merge_seconds_var, 0.0, 180.0, 5.0,
-            "Максимальная пауза для объединения соседних серий одного человека. 0 отключает этот этап.")
+            "По умолчанию 45 секунд. Увеличьте, если снимаете одного человека с перерывами. При 0 объединение возможно только при нулевой паузе.")
         row = self._spin_row(tab, row, "Дистанция объединения через паузу:", self.cross_merge_distance_var, 0.15, 0.45, 0.01,
             "Максимальная дистанция между признаками лиц при объединении соседних серий; по умолчанию 0.30.")
         row = self._spin_row(tab, row, "Мин. кадров итоговой серии:", self.min_frames_var, 1, 20, 1,
@@ -994,26 +1051,26 @@ class MainWindow(tk.Tk):
         tab.columnconfigure(1, weight=1)
         row = 0
         row = self._spin_row(tab, row, "preview, длинная сторона:", self.preview_var, 1024, 5000, 128,
-            "Рекомендуется: 1800–2400 px; по умолчанию 2048.")
+            "По умолчанию 2048 пикселей по длинной стороне. Больший размер сохраняет больше мелких деталей, но требует больше времени и памяти. Обычно достаточно 1800–2400.")
         row = self._spin_row(tab, row, "порог детектора:", self.det_thresh_var, 0.10, 0.80, 0.05,
-            "Рекомендуется: 0.20–0.30; по умолчанию 0.25.")
+            "По умолчанию 0.25. Уменьшите порог, если детектор пропускает лица. Повышайте, если за лица часто принимаются посторонние объекты. Обычно подходит 0.20–0.30.")
         row = self._spin_row(tab, row, "размер детектора, px:", self.det_size_portrait_var, 320, 1280, 32,
-            "Рекомендуется: 640; 800–1024 для ростовых/дальних кадров. Кратно 32.")
+            "По умолчанию 640 пикселей. Для дальних и ростовых портретов попробуйте 800–1024. При увеличении детектор видит более мелкие лица и работает дольше. Значение должно делиться на 32.")
         row = self._spin_row(tab, row, "мин. площадь лица, %:", self.face_min_pct_var, 0.01, 5.0, 0.01,
-            "Рекомендуется: 0.03–0.15%; по умолчанию 0.05%.")
+            "По умолчанию 0.05% площади кадра. Лица меньшего размера пропускаются. Снижайте для ростовых портретов, повышайте, чтобы исключить людей на заднем плане.")
 
     def _build_group_advanced(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
         row = self._section(tab, row, "Основной проход")
         row = self._spin_row(tab, row, "preview, длинная сторона:", self.group_preview_var, 1600, 6000, 128,
-            "По умолчанию 3200. Больше → лучше распознаются дальние лица, но медленнее декодирование.")
+            "По умолчанию 3200 пикселей по длинной стороне. Увеличение помогает сохранить детали дальних лиц, но требует больше памяти и времени. Для финальной проверки взгляда размер задаётся отдельно.")
         row = self._spin_row(tab, row, "размер детектора, px:", self.group_det_size_var, 512, 2048, 32,
-            "По умолчанию 1024. Больше — лучше обнаруживаются мелкие лица, но возрастает нагрузка.")
+            "По умолчанию 1024 пикселя. Увеличьте, если в заднем ряду пропускаются мелкие лица. Больший размер увеличивает время обработки. Значение должно делиться на 32.")
         row = self._spin_row(tab, row, "порог детектора:", self.group_det_thresh_var, 0.08, 0.60, 0.01,
-            "По умолчанию 0.22. Меньше → чувствительнее, но больше ложных лиц.")
+            "По умолчанию 0.22. Уменьшите порог, если пропускаются участники группы. Повышайте, если за лица часто принимаются посторонние объекты.")
         row = self._spin_row(tab, row, "мин. площадь лица, %:", self.group_min_face_pct_var, 0.005, 1.0, 0.005,
-            "По умолчанию 0.035%. Исключает слишком мелкие лица при определении состава группы.")
+            "По умолчанию 0.035% площади кадра. Лица меньшего размера пропускаются. Снижайте для дальних рядов, повышайте для исключения людей на заднем плане.")
         row = self._section(tab, row, "Взгляд в камеру — финальная проверка")
         ttk.Label(
             tab,
@@ -1021,7 +1078,7 @@ class MainWindow(tk.Tk):
             wraplength=790,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 6)); row += 1
         for label, var, lo, hi, inc, help_text in [
-            ("Взгляд — сколько лучших дублей проверять:", self.group_camera_attention_shortlist_var, 2, 8, 1, "По умолчанию 5. Больше → выше шанс найти удачный взгляд, но почти линейно растёт время финальной проверки."),
+            ("Взгляд — сколько лучших дублей проверять:", self.group_camera_attention_shortlist_var, 2, 8, 1, "По умолчанию 5. Задаёт число лучших кадров для первой проверки. Если уверенных оценок недостаточно, программа может проверить дополнительные кадры. Увеличение числа кандидатов обычно замедляет обработку."),
             ("Взгляд — preview, длинная сторона:", self.group_camera_attention_preview_var, 2400, 7000, 128, "По умолчанию 4800. Это применяется только к короткому списку лучших кадров, а не ко всей съёмке."),
             ("Взгляд — размер детектора, px:", self.group_camera_attention_det_size_var, 640, 2048, 32, "По умолчанию 1280. Кратно 32. Этот детектор используется только для короткого списка финальной проверки взгляда."),
             ("Взгляд — мин. ширина глаза, px:", self.group_camera_attention_min_eye_px_var, 8.0, 40.0, 1.0, "По умолчанию 14 px. Меньше → больше детей получают оценку взгляда, но растёт риск ошибки. Для глаз меньше порога взгляд считается неопределённым."),
@@ -1033,11 +1090,63 @@ class MainWindow(tk.Tk):
             if label.startswith("Взгляд — размер детектора"):
                 self._camera_attention_detector_widgets.extend(row_widgets)
 
+    @staticmethod
+    def _cache_files():
+        folder = ROOT / "runtime" / "cache"
+        db = "frame_assessments.sqlite3"
+        return [folder / name for name in (db, db+"-wal", db+"-shm", db+"-journal", "capture_times.json")]
+
+    def _refresh_cache(self):
+        total = 0
+        found = False
+        try:
+            for path in self._cache_files():
+                try:
+                    total += path.stat().st_size
+                    found = True
+                except FileNotFoundError:
+                    continue
+        except OSError:
+            self.cache_info.set("Кэш недоступен")
+            self.clear_cache_btn.configure(state="disabled")
+            return
+        size = f"{total/1048576:.1f} МБ" if total >= 1048576 else f"{(total+1023)//1024} КБ"
+        self.cache_info.set("Кэш анализа  ·  " + size)
+        self.clear_cache_btn.configure(state="normal" if found and self._started_at is None else "disabled")
+
+    def _clear_cache(self):
+        if self._started_at is not None or self.worker is not None:
+            return
+        if not messagebox.askyesno("Очистить кэш?", "Удалить результаты анализа лиц и кэш EXIF для всех папок?\n\nФотографии, метки, модели и настройки сохранятся.", parent=self):
+            return
+        try:
+            for path in self._cache_files():
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Очистка кэша", f"Не удалось полностью очистить кэш. Закройте другие окна Photo Select AI и повторите попытку.\n{exc}", parent=self)
+        finally:
+            self._refresh_cache()
+
+    def _update_timing(self, now=None):
+        if self._started_at is None:
+            return
+        elapsed = max(0, (monotonic() if now is None else now) - self._started_at)
+        hours, rest = divmod(int(elapsed), 3600)
+        minutes, seconds = divmod(rest, 60)
+        rate = f"{self._processed/elapsed:.2f}".replace(".", ",") if elapsed and self._processed else "—"
+        self.timing_var.set(f"Время  {hours:02}:{minutes:02}:{seconds:02}     •     Средняя скорость  {rate} кадр/с")
+
     def _build_runtime_advanced(self, tab):
         tab.columnconfigure(1, weight=1)
         row = 0
         ttk.Label(tab, text="Настройки модели оценки лиц, производительности и InsightFace/CUDA.", wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 10)); row += 1
 
+        ttk.Label(tab, textvariable=self.cache_info).grid(row=row, column=0, sticky="w")
+        self.clear_cache_btn = ttk.Button(tab, text="Очистить кэш", command=self._clear_cache)
+        self.clear_cache_btn.grid(row=row, column=1, sticky="w", pady=(0, 6))
+        ToolTip(self.clear_cache_btn, "Удаляет сохранённые результаты анализа лиц и время съёмки из EXIF для всех папок. Следующий анализ займёт больше времени. Модели, настройки, фотографии и метки сохранятся.")
+        self._refresh_cache()
+        row += 1
         row = self._section(tab, row, "Модель оценки лиц")
         available_models = _available_preference_model_labels(self.personal_preference_available)
         row = self._combo_row(
@@ -1107,11 +1216,11 @@ class MainWindow(tk.Tk):
         self._provider_combo = next(w for w in self._grid_row_widgets(tab, r) if isinstance(w, ttk.Combobox))
         r = row
         row = self._combo_row(tab, row, "Алгоритм cuDNN Conv:", self.cuda_algo_var, ("HEURISTIC", "EXHAUSTIVE", "DEFAULT"),
-            "Рекомендуется: HEURISTIC для RTX 50xx.")
+            "HEURISTIC быстро подбирает алгоритм свёртки и используется по умолчанию. EXHAUSTIVE сравнивает варианты при запуске, что может увеличить время подготовки. DEFAULT использует стандартный алгоритм. Действует при работе через CUDA.")
         self._gpu_control_widgets.extend(self._grid_row_widgets(tab, r))
         r = row
         row = self._check_row(tab, row, "Автопереход CUDA → CPU при ошибке:", self.cuda_fallback_var,
-            "Рекомендуется: включено как защита от потери кадров.")
+            "При ошибке CUDA программа попробует продолжить анализ на процессоре. Это может увеличить время обработки. При отключённом переходе ошибка GPU может остановить анализ.")
         self._gpu_control_widgets.extend(self._grid_row_widgets(tab, r))
         self._gpu_status_var = tk.StringVar(value="Определение доступности CUDA…")
         ttk.Label(tab, textvariable=self._gpu_status_var, wraplength=790).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
@@ -1121,7 +1230,9 @@ class MainWindow(tk.Tk):
         return row + 1
 
     def _help_label(self, parent, row: int, text: str, help_text: str):
-        ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w", pady=3)
+        caption = ttk.Label(parent, text=text)
+        caption.grid(row=row, column=0, sticky="w", pady=3)
+        ToolTip(caption, help_text)
         help_label = ttk.Label(parent, text=" ⓘ ", anchor="center", cursor="hand2")
         help_label.grid(row=row, column=2, sticky="w", padx=(6, 0))
         ToolTip(help_label, help_text)
@@ -1611,6 +1722,10 @@ class MainWindow(tk.Tk):
         self._last_gui_progress = 0.0
         self.history.configure(state="normal")
         self.history.delete("1.0", "end")
+        self._measurements.clear()
+        self.copy_times.configure(state="disabled")
+        self.copy_notice.configure(text="")
+        self._job_mode = "Группы" if self.mode_var.get() == "group" else "Портреты"
         self.history.configure(state="disabled")
         self._show_page("Работа")
         self.status_var.set("Подготовка анализа…")
@@ -1650,14 +1765,17 @@ class MainWindow(tk.Tk):
             pipeline = AnalysisPipeline(
                 cfg,
                 cancel_event=self.cancel_event,
-                progress=lambda p, m: self.events.put(("progress", (p, m))),
+                progress=lambda p, m: self.events.put(("progress", (p, m, pipeline.processed_count))),
                 message=lambda m: self.events.put(("message", m)),
             )
             stats, selections = pipeline.run(folder)
+            self.events.put(("finished_at", monotonic()))
             self.events.put(("done", (stats, selections)))
         except CancelledError:
+            self.events.put(("finished_at", monotonic()))
             self.events.put(("cancelled", None))
         except Exception as exc:
+            self.events.put(("finished_at", monotonic()))
             self.events.put(("error", str(exc)))
 
     def _cancel(self):
@@ -1669,7 +1787,7 @@ class MainWindow(tk.Tk):
             for _ in range(100):
                 kind, payload = self.events.get_nowait()
                 if kind == "progress":
-                    p, m = payload
+                    p, m, self._processed = payload
                     try:
                         value = max(0.0, min(100.0, float(p)))
                     except (TypeError, ValueError):
@@ -1685,6 +1803,9 @@ class MainWindow(tk.Tk):
                     self.status_var.set(str(m))
                     self._show_history(f"{value:5.1f}%   {m}")
                 elif kind == "message":
+                    if str(payload).startswith(("Подготовка превью (", "Очередь превью:", "Кэш анализа:", "Сканирование и подготовка:", "Распознавание лиц:", "Основной анализ:", "Проверка брака:", "Из времени отбора на повторный анализ взгляда:", "Разделение серий и отбор:", "Запись результатов:")):
+                        self._measurements.append(str(payload))
+                        self.copy_times.configure(state="normal")
                     self._append(str(payload) + "\n")
                 elif kind == "hardware":
                     summary, candidate = payload
@@ -1702,6 +1823,9 @@ class MainWindow(tk.Tk):
                         else:
                             self.folder_status_var.set("Поддерживаемые фотографии не найдены")
                         self._apply_start_state()
+                elif kind == "finished_at":
+                    self._update_timing(payload)
+                    self._started_at = None
                 elif kind == "done":
                     stats, selections = payload
                     self.worker = None
@@ -1741,15 +1865,21 @@ class MainWindow(tk.Tk):
                     messagebox.showerror("Photo Select AI", str(payload))
         except queue.Empty:
             pass
+        self._update_timing()
         self.after(80, self._poll_events)
 
     def _set_running_state(self, running: bool):
         if running:
+            self._started_at = monotonic()
+            self._processed = 0
+            self._update_timing()
+            self.clear_cache_btn.configure(state="disabled")
             self.start_btn.configure(state="disabled")
             self.cancel_btn.configure(state="normal")
             self.folder_entry.configure(state="disabled")
             self.browse_btn.configure(state="disabled")
         else:
+            self._refresh_cache()
             self.cancel_btn.configure(state="disabled")
             self.folder_entry.configure(state="normal")
             self.browse_btn.configure(state="normal")
@@ -1760,6 +1890,51 @@ class MainWindow(tk.Tk):
         enabled = self._folder_is_valid and not running and not force_disabled
         if hasattr(self, "start_btn"):
             self.start_btn.configure(state="normal" if enabled else "disabled")
+
+    def _history_popup(self, event):
+        self.history.focus_set()
+        self.history_menu.entryconfigure(0, state="normal" if self.history.tag_ranges("sel") else "disabled")
+        self.history_menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _history_key(self, event):
+        # Windows virtual keys are independent of the active keyboard layout.
+        key = event.keysym.lower()
+        if key in ("c", "cyrillic_es", "insert") or (self.tk.call("tk", "windowingsystem") == "win32" and event.keycode == 67):
+            return self._copy_selection()
+        if key in ("a", "cyrillic_ef") or (self.tk.call("tk", "windowingsystem") == "win32" and event.keycode == 65):
+            return self._select_history()
+
+    def _select_history(self, event=None):
+        self.history.focus_set()
+        self.history.tag_add("sel", "1.0", "end-1c")
+        return "break"
+
+    def _copy_selection(self, event=None):
+        if self.history.tag_ranges("sel"):
+            self._put_text(self.history.get("sel.first", "sel.last"))
+        return "break"
+
+    def _copy_history(self):
+        self._put_text(self.history.get("1.0", "end-1c"))
+
+    def _copy_times(self):
+        self._put_text("\n".join([f"Photo Select AI {__version__} · {self._job_mode} · кадров: {self._processed}",
+                                   *self._measurements, self.timing_var.get()]))
+
+    def _put_text(self, text):
+        if not text:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        except tk.TclError:
+            messagebox.showerror("Копирование", "Буфер обмена недоступен. Повторите попытку.", parent=self)
+            return
+        self.copy_notice.configure(text="Скопировано")
+        if self._notice_timer is not None:
+            self.after_cancel(self._notice_timer)
+        self._notice_timer = self.after(1800, lambda: self.copy_notice.configure(text=""))
 
     def _show_history(self, value: str):
         follow = self.history.yview()[1] >= 0.999

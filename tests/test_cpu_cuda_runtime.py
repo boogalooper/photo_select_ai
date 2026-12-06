@@ -36,7 +36,7 @@ class NvidiaDetectionTests(unittest.TestCase):
             self.assertIsNone(nvidia.query_nvidia())
 
     def test_missing_executable_is_cpu(self):
-        with patch.object(nvidia.shutil, 'which', return_value=None), patch.object(nvidia.Path, 'is_file', return_value=False), patch.object(nvidia.subprocess, 'run') as run:
+        with patch.object(nvidia.shutil, 'which', return_value=None), patch.object(nvidia.subprocess, 'run') as run:
             self.assertIsNone(nvidia.query_nvidia())
             run.assert_not_called()
 

@@ -1,6 +1,23 @@
 from __future__ import annotations
 
 from io import BytesIO
+from contextvars import ContextVar
+from time import perf_counter
+
+preview_timings = ContextVar("preview_timings", default=None)
+
+
+def _timed(stage, fn, *args, **kwargs):
+    data = preview_timings.get()
+    if data is None:
+        return fn(*args, **kwargs)
+    start = perf_counter()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        data[stage] = data.get(stage, 0.0) + (perf_counter() - start)
+
+
 import mmap
 from pathlib import Path
 from typing import Callable
@@ -27,10 +44,11 @@ _JPEG_HEADER_SCAN_BYTES = 512 * 1024
 
 
 def _resize_rgb(image: Image.Image, long_edge: int) -> np.ndarray:
-    image = ImageOps.exif_transpose(image).convert("RGB")
+    image = _timed("orientation", ImageOps.exif_transpose, image)
+    image = _timed("rgb", image.convert, "RGB")
     if max(image.size) > long_edge:
-        image.thumbnail((long_edge, long_edge), Image.Resampling.LANCZOS)
-    return np.asarray(image, dtype=np.uint8)
+        _timed("resize", image.thumbnail, (long_edge, long_edge), Image.Resampling.LANCZOS)
+    return _timed("rgb", np.asarray, image, dtype=np.uint8)
 
 
 def load_preview(
@@ -41,7 +59,8 @@ def load_preview(
 ) -> np.ndarray:
     if path.suffix.lower() in RAW_EXTENSIONS:
         return _load_raw(path, long_edge, raw_fallback_half_size, source_callback)
-    with Image.open(path) as image:
+    with _timed("open_image", Image.open, path) as image:
+        _timed("jpeg" if image.format == "JPEG" else "open_image", image.load)
         return _resize_rgb(image, long_edge)
 
 
@@ -155,16 +174,16 @@ def _load_raw(
 ) -> np.ndarray:
     import rawpy
 
-    with rawpy.imread(str(path)) as raw:
+    with _timed("open_raw", rawpy.imread, str(path)) as raw:
         thumb_rgb: np.ndarray | None = None
         thumb_area = 0
         thumb_long_edge = 0
 
         try:
-            thumb = raw.extract_thumb()
+            thumb = _timed("extract", raw.extract_thumb)
             if thumb.format == rawpy.ThumbFormat.JPEG:
-                with Image.open(BytesIO(thumb.data)) as image:
-                    image.load()
+                with _timed("jpeg", Image.open, BytesIO(thumb.data)) as image:
+                    _timed("jpeg", image.load)
                     thumb_area = int(image.width) * int(image.height)
                     thumb_long_edge = max(image.size)
                     thumb_rgb = _resize_rgb(image, long_edge)
@@ -188,11 +207,11 @@ def _load_raw(
                 source_callback("rawpy_preview")
             return thumb_rgb
 
-        embedded_jpeg = _extract_largest_embedded_jpeg(path, larger_than_area=thumb_area)
+        embedded_jpeg = _timed("scan", _extract_largest_embedded_jpeg, path, larger_than_area=thumb_area)
         if embedded_jpeg is not None:
             try:
-                with Image.open(BytesIO(embedded_jpeg)) as image:
-                    image.load()
+                with _timed("jpeg", Image.open, BytesIO(embedded_jpeg)) as image:
+                    _timed("jpeg", image.load)
                     if source_callback is not None:
                         source_callback("embedded_jpeg")
                     return _resize_rgb(image, long_edge)
@@ -207,7 +226,7 @@ def _load_raw(
                 source_callback("rawpy_preview")
             return thumb_rgb
 
-        arr = raw.postprocess(
+        arr = _timed("demosaic", raw.postprocess,
             half_size=bool(half_size),
             use_camera_wb=True,
             no_auto_bright=True,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -45,22 +46,49 @@ class PublicPortraitPreferenceScorer:
         return self.SOURCE_NAME
 
     def score_face(self, face_rgb: np.ndarray) -> tuple[float, float]:
-        bgr = cv2.cvtColor(face_rgb, cv2.COLOR_RGB2BGR)
-        interpolation = cv2.INTER_AREA if max(bgr.shape[:2]) >= 224 else cv2.INTER_CUBIC
-        face = cv2.resize(bgr, (224, 224), interpolation=interpolation)
-        blob = cv2.dnn.blobFromImage(
-            face,
-            scalefactor=1.0 / 255.0,
-            size=(224, 224),
-            mean=(104.0, 117.0, 123.0),
-            swapRB=False,
-            crop=False,
+        return self._forward([face_rgb])[0]
+
+    def score_faces(self, crops):
+        scores = []
+        for start in range(0, len(crops), 8):
+            batch = crops[start:start + 8]
+            if len(batch) == 1 or getattr(self, "_single_only", False):
+                scores.extend(self.score_face(face) for face in batch)
+                continue
+            try:
+                values = self._forward(batch)
+                if not getattr(self, "_batch_verified", False):
+                    reference = [self.score_face(face) for face in batch]
+                    if not np.allclose(values, reference, rtol=0, atol=1e-5):
+                        self._single_only = True
+                        logging.getLogger("photo_select_ai").warning("FBP batch mismatch, using individual scores")
+                    self._batch_verified = True
+                    values = reference
+            except (cv2.error, RuntimeError, ValueError) as exc:
+                self._single_only = True
+                logging.getLogger("photo_select_ai").warning("FBP batch unavailable: %s", exc)
+                values = [self.score_face(face) for face in batch]
+            scores.extend(values)
+        return scores
+
+    def _forward(self, crops):
+        faces = []
+        for crop in crops:
+            bgr = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
+            interpolation = cv2.INTER_AREA if max(bgr.shape[:2]) >= 224 else cv2.INTER_CUBIC
+            faces.append(cv2.resize(bgr, (224, 224), interpolation=interpolation))
+        make_blob = cv2.dnn.blobFromImage if len(faces) == 1 else cv2.dnn.blobFromImages
+        blob = make_blob(
+            faces[0] if len(faces) == 1 else faces, scalefactor=1.0 / 255.0, size=(224, 224),
+            mean=(104.0, 117.0, 123.0), swapRB=False, crop=False,
         )
         self.net.setInput(blob)
         output = np.asarray(self.net.forward(), dtype=np.float32).reshape(-1)
-        if output.size == 0:
-            raise RuntimeError("Portrait preference model returned an empty output")
-        raw = float(output[0])
+        if output.size != len(crops) and (len(crops) > 1 or not output.size):
+            raise RuntimeError("Unexpected FBP output size")
+        return [self._normalize(float(raw)) for raw in output[:len(crops)]]
+
+    def _normalize(self, raw):
         if not math.isfinite(raw):
             raise RuntimeError(f"Portrait preference model returned a non-finite score: {raw}")
         normalized = (raw - self.raw_min) / (self.raw_max - self.raw_min)
@@ -326,10 +354,9 @@ class PortraitPreferenceScorer:
         )
 
         if self.public is not None:
-            for index, crop in enumerate(public_crops):
-                if crop is None:
-                    continue
-                public_score, public_raw = self.public.score_face(crop)
+            indices = [i for i, crop in enumerate(public_crops) if crop is not None]
+            scores = self.public.score_faces([public_crops[i] for i in indices])
+            for index, (public_score, public_raw) in zip(indices, scores):
                 item = result[index]
                 item["public_score"] = public_score
                 item["public_raw"] = public_raw
