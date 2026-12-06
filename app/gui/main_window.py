@@ -19,6 +19,8 @@ from app.gui.app_icon import prepare_taskbar, set_window_icon
 from app.utils.hardware import detect_hardware
 from app.xmp.writer import red_label_value, yellow_label_value, reject_label_value, existing_label_policy
 
+CACHE_LIMITS = {"256 МБ": 256, "512 МБ": 512, "1 ГБ": 1024, "2 ГБ": 2048, "5 ГБ": 5120, "Без ограничения": 0}
+
 LABEL_POLICIES = {"update": "Обновлять метки действий", "preserve": "Сохранять существующие"}
 
 
@@ -261,6 +263,8 @@ class MainWindow(tk.Tk):
         self.provider_var = tk.StringVar(value=saved("insightface_provider", config["analysis"].get("insightface_provider", "auto")))
         self.cuda_algo_var = tk.StringVar(value=saved("cuda_conv_algo", config["analysis"].get("insightface_cuda_conv_algo", "HEURISTIC")))
         self.cuda_fallback_var = tk.BooleanVar(value=bool(saved("cuda_fallback", config["analysis"].get("insightface_cuda_fallback_cpu", True))))
+        limit = saved("cache_limit", "1 ГБ")
+        self.cache_limit_var = tk.StringVar(value=limit if str(limit) in CACHE_LIMITS else "1 ГБ")
         saved_workers = saved("cpu_workers", config.get("runtime", {}).get("cpu_workers", 2))
         try:
             saved_workers = int(saved_workers)
@@ -367,7 +371,8 @@ class MainWindow(tk.Tk):
 
         self._started_at = None
         self._processed = 0
-        self.timing_var = tk.StringVar(value="Время  00:00:00     •     Средняя скорость  — кадр/с")
+        self._analysis_rate = 0.0
+        self.timing_var = tk.StringVar(value="Время  00:00:00     •     За всё время  — кадр/с     •     Основной анализ  — кадр/с")
         self.cache_info = tk.StringVar()
         self.progress_var = tk.DoubleVar(value=0.0)
         self.progress_text_var = tk.StringVar(value="0.0%")
@@ -581,7 +586,7 @@ class MainWindow(tk.Tk):
         ttk.Label(footer, textvariable=self.progress_text_var, anchor="e").grid(row=1, column=3, sticky="e")
         timing = ttk.Label(footer, textvariable=self.timing_var)
         timing.grid(row=2, column=0, columnspan=4, sticky="w")
-        ToolTip(timing, "Средняя скорость за всё время задания, включая подготовку, кадры из кэша, отбор и запись меток. Повторные проверки лиц не увеличивают число кадров.")
+        ToolTip(timing, "За всё время — с начала задания, включая подготовку, отбор и запись меток. Основной анализ — средняя с начала анализа лиц до конца этого этапа. Обе скорости включают кадры из кэша. Повторные проверки лиц не увеличивают число кадров.")
         ttk.Label(footer, textvariable=self.hardware_var, wraplength=800).grid(row=3, column=0, columnspan=4, sticky="w")
 
     def _build_portrait_options(self, tab):
@@ -1134,7 +1139,8 @@ class MainWindow(tk.Tk):
         hours, rest = divmod(int(elapsed), 3600)
         minutes, seconds = divmod(rest, 60)
         rate = f"{self._processed/elapsed:.2f}".replace(".", ",") if elapsed and self._processed else "—"
-        self.timing_var.set(f"Время  {hours:02}:{minutes:02}:{seconds:02}     •     Средняя скорость  {rate} кадр/с")
+        analysis = f"{self._analysis_rate:.2f}".replace(".", ",") if self._analysis_rate else "—"
+        self.timing_var.set(f"Время  {hours:02}:{minutes:02}:{seconds:02}     •     За всё время  {rate} кадр/с     •     Основной анализ  {analysis} кадр/с")
 
     def _build_runtime_advanced(self, tab):
         tab.columnconfigure(1, weight=1)
@@ -1147,6 +1153,8 @@ class MainWindow(tk.Tk):
         ToolTip(self.clear_cache_btn, "Удаляет сохранённые результаты анализа лиц и время съёмки из EXIF для всех папок. Следующий анализ займёт больше времени. Модели, настройки, фотографии и метки сохранятся.")
         self._refresh_cache()
         row += 1
+        row = self._combo_row(tab, row, "Лимит кэша:", self.cache_limit_var, tuple(CACHE_LIMITS),
+            "Общий размер кэша анализа лиц и EXIF для всех папок. После задания при превышении лимита удаляются старые записи с запасом для новых. Во время работы размер может временно превысить лимит. Без ограничения — только ручная очистка. По умолчанию 1 ГБ.")
         row = self._section(tab, row, "Модель оценки лиц")
         available_models = _available_preference_model_labels(self.personal_preference_available)
         row = self._combo_row(
@@ -1694,6 +1702,7 @@ class MainWindow(tk.Tk):
                 "runtime": {
                     "mode": self.mode_var.get(),
                     "choose_best": self.choose_var.get(), "mark_rejects": self.reject_var.get(),
+                    "cache_limit_mb": CACHE_LIMITS[self.cache_limit_var.get()],
                     "cpu_workers": int(self.cpu_workers_var.get()),
                     "parallel_face_analysis": self._gpu_controls_active() and bool(self.parallel_face_analysis_var.get()),
                     "parallel_face_workers": self._gpu_number("parallel_face_workers", self.parallel_face_workers_var, int),
@@ -1765,7 +1774,7 @@ class MainWindow(tk.Tk):
             pipeline = AnalysisPipeline(
                 cfg,
                 cancel_event=self.cancel_event,
-                progress=lambda p, m: self.events.put(("progress", (p, m, pipeline.processed_count))),
+                progress=lambda p, m: self.events.put(("progress", (p, m, pipeline.processed_count, pipeline.analysis_rate))),
                 message=lambda m: self.events.put(("message", m)),
             )
             stats, selections = pipeline.run(folder)
@@ -1787,7 +1796,7 @@ class MainWindow(tk.Tk):
             for _ in range(100):
                 kind, payload = self.events.get_nowait()
                 if kind == "progress":
-                    p, m, self._processed = payload
+                    p, m, self._processed, self._analysis_rate = payload
                     try:
                         value = max(0.0, min(100.0, float(p)))
                     except (TypeError, ValueError):
@@ -1872,6 +1881,7 @@ class MainWindow(tk.Tk):
         if running:
             self._started_at = monotonic()
             self._processed = 0
+            self._analysis_rate = 0.0
             self._update_timing()
             self.clear_cache_btn.configure(state="disabled")
             self.start_btn.configure(state="disabled")
@@ -1963,6 +1973,7 @@ class MainWindow(tk.Tk):
             self.provider_var.set(str(c["analysis"].get("insightface_provider", "auto")))
             self.cuda_algo_var.set(str(c["analysis"].get("insightface_cuda_conv_algo", "HEURISTIC")))
             self.cuda_fallback_var.set(bool(c["analysis"].get("insightface_cuda_fallback_cpu", True)))
+            self.cache_limit_var.set("1 ГБ")
             self.cpu_workers_var.set(max(1, min(8, int(c.get("runtime", {}).get("cpu_workers", 2) or 2))))
             self.parallel_face_analysis_var.set(bool(c.get("runtime", {}).get("parallel_face_analysis", False)))
             self.parallel_face_workers_var.set(max(2, min(4, int(c.get("runtime", {}).get("parallel_face_workers", 2) or 2))))
@@ -2043,6 +2054,7 @@ class MainWindow(tk.Tk):
             "insightface_provider": self.provider_var,
             "cuda_conv_algo": self.cuda_algo_var,
             "cuda_fallback": self.cuda_fallback_var,
+            "cache_limit": self.cache_limit_var,
             "cpu_workers": self.cpu_workers_var,
             "parallel_face_analysis": self.parallel_face_analysis_var,
             "parallel_face_workers": self.parallel_face_workers_var,

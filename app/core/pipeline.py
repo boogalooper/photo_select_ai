@@ -29,7 +29,7 @@ from app.analysis import recovery
 from app.analysis.scoring import select_portrait, sort_portrait_selections
 from app.core.models import FrameAssessment, RunStats, Selection
 from app.paths import ROOT
-from app.core.assessment_cache import AssessmentCache, input_key, signature
+from app.core.assessment_cache import AssessmentCache, input_key, signature, trim_cache
 from app.core.preview import load_preview, preview_timings
 from queue import SimpleQueue, Empty
 from app.core.scanner import ScanReport, scan_photos
@@ -577,6 +577,7 @@ class AnalysisPipeline:
         stats = RunStats(run_mode=self.mode)
         selections: list[Selection] = []
         self._cache_hits = 0
+        self.analysis_rate = 0.0
         self.processed_count = 0
         self._active_stats = stats
         self._gpu_backend_active = None
@@ -711,6 +712,7 @@ class AnalysisPipeline:
                     processed_files += 1
                     stats.files_analyzed = processed_files
                     self.processed_count = processed_files
+                    self.analysis_rate = processed_files / max(1e-6, perf_counter() - analysis_start)
                     analysis_end = 55.0 if self.mode == "group" else 78.0
                     pct = 8.0 + (analysis_end - 8.0) * processed_files / len(photos)
                     self.progress(pct, f"Анализ лиц: {photo.path.name} | блок {candidate_no}/{len(candidates)}")
@@ -729,6 +731,7 @@ class AnalysisPipeline:
                 self._close_analyzer_pool(analyzers)
 
             main_end = perf_counter()
+            self.analysis_rate = processed_files / max(1e-6, main_end - analysis_start)
             preference = sum(getattr(a, "preference_seconds", 0.0) for a in analyzers)
             detection = sum(getattr(a, "detection_seconds", 0.0) for a in analyzers)
             self.message(f"Основной анализ: {main_end-analysis_start:.2f} с. "
@@ -854,6 +857,9 @@ class AnalysisPipeline:
             if loading is not None and not loading.cancelled() and loading.exception() is None:
                 self._close_analyzer_pool(loading.result()[0])
             self._active_stats = None
+            note = trim_cache(ROOT / "runtime" / "cache", self.config["runtime"].get("cache_limit_mb", 1024))
+            if note:
+                self.message(note)
             if self.config["runtime"].get("cleanup_temp_on_exit", True):
                 cleanup_temp()
         self.progress(100.0, "Готово")
